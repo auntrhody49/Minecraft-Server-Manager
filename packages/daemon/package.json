@@ -1,0 +1,41 @@
+{
+  "name": "@msm/daemon",
+  "version": "1.1.0",
+  "license": "MIT",
+  "author": "Minecraft Server Manager Contributors",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@msm/shared": "workspace:*",
+    "archiver": "^7.0.1",
+    "cors": "^2.8.5",
+    "croner": "^9.0.0",
+    "express": "^5.1.0",
+    "js-yaml": "^4.1.0",
+    "multer": "^2.0.1",
+    "selfsigned": "^5.5.0",
+    "smol-toml": "^1.3.3",
+    "ws": "^8.18.1",
+    "yauzl": "^3.2.0"
+  },
+  "devDependencies": {
+    "@types/archiver": "^6.0.3",
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.1",
+    "@types/js-yaml": "^4.0.9",
+    "@types/multer": "^1.4.12",
+    "@types/node": "^22.14.0",
+    "@types/ws": "^8.18.1",
+    "@types/yauzl": "^2.10.3",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  }
+}

@@ -1,0 +1,42 @@
+appId: com.msm.minecraft-server-manager
+productName: Minecraft Server Manager
+copyright: Copyright (c) 2026 Minecraft Server Manager Contributors (MIT License)
+asar: true
+directories:
+  output: ../../release
+files:
+  - dist/**
+  - assets/icon.png
+  - assets/icon.ico
+  - package.json
+extraResources:
+  - from: resources/daemon.cjs
+    to: daemon.cjs
+  - from: resources/renderer
+    to: renderer
+  - from: resources/scripts
+    to: scripts
+  - from: resources/LICENSE
+    to: LICENSE
+  - from: assets/icon.png
+    to: icon.png
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: assets/icon.ico
+  artifactName: msm-installer.exe
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Minecraft Server Manager
+  installerIcon: assets/icon.ico
+  uninstallerIcon: assets/icon.ico
+  installerHeaderIcon: assets/icon.ico
+  deleteAppDataOnUninstall: false
+  runAfterFinish: true

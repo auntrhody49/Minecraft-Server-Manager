@@ -1,0 +1,17 @@
+node_modules/
+dist/
+release/
+packages/electron/resources/
+.msm-data/
+*.log
+audit.log*
+daemon.token
+secrets*.json
+*.key
+*.crt
+*.pem
+*.p12
+.DS_Store
+Thumbs.db
+.env
+.env.*

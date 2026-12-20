@@ -1,0 +1,37 @@
+{
+  "name": "minecraft-server-manager",
+  "version": "1.1.0",
+  "license": "MIT",
+  "author": "Minecraft Server Manager Contributors",
+  "private": true,
+  "description": "Local Windows desktop manager for Minecraft servers with customizable per-server UI, safe backups, Google Drive sync, hardened remote sharing, and WoL pre-login daemon support.",
+  "homepage": "https://github.com/auntrhody49/Minecraft-Server-Manager",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/auntrhody49/Minecraft-Server-Manager.git"
+  },
+  "bugs": {
+    "url": "https://github.com/auntrhody49/Minecraft-Server-Manager/issues"
+  },
+  "scripts": {
+    "dev": "concurrently -k -n daemon,ui,electron -c cyan,magenta,green \"pnpm --filter @msm/daemon dev\" \"pnpm --filter @msm/renderer dev\" \"wait-on http://127.0.0.1:5173 && pnpm --filter @msm/electron dev\"",
+    "dev:web": "concurrently -k -n daemon,ui -c cyan,magenta \"pnpm --filter @msm/daemon dev\" \"pnpm --filter @msm/renderer dev\"",
+    "build": "pnpm --filter @msm/shared build && pnpm --filter @msm/daemon build && pnpm --filter @msm/renderer build && pnpm --filter @msm/electron build",
+    "prepare:release": "node scripts/prepare-release.mjs",
+    "version:bump": "node scripts/bump-version.mjs",
+    "dist:win": "pnpm build && node scripts/prepare-release.mjs && pnpm --filter @msm/electron package:win && node scripts/generate-checksums.mjs",
+    "start": "pnpm --filter @msm/electron start",
+    "daemon": "pnpm --filter @msm/daemon start",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run",
+    "service:install": "powershell -ExecutionPolicy Bypass -File scripts/install-boot-service.ps1",
+    "service:uninstall": "powershell -ExecutionPolicy Bypass -File scripts/uninstall-boot-service.ps1"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1",
+    "wait-on": "^8.0.3"
+  }
+}

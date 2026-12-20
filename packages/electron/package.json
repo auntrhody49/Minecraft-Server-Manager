@@ -1,0 +1,22 @@
+{
+  "name": "@msm/electron",
+  "version": "1.1.0",
+  "license": "MIT",
+  "private": true,
+  "description": "Minecraft Server Manager desktop application for Windows",
+  "author": "Minecraft Server Manager Contributors",
+  "main": "./dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -p tsconfig.json && electron . --dev",
+    "start": "electron .",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "package:win": "electron-builder --config electron-builder.yml --win nsis"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "electron": "^35.1.5",
+    "electron-builder": "^26.8.1",
+    "typescript": "^5.8.2"
+  }
+}
