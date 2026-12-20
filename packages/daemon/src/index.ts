@@ -35,6 +35,7 @@ async function main(): Promise<void> {
     isServiceMode ? 'service' : 'standalone',
     sharingManager,
     securityGuard,
+    () => store.getSettings().remoteSharing.mode === 'cloudflare-tunnel',
   );
 
   const processManager = new ProcessManager(store, wsHub);
@@ -44,6 +45,8 @@ async function main(): Promise<void> {
   const remoteClientManager = new RemoteClientManager(store, wsHub);
 
   let remoteServerManager: RemoteServerManager | null = null;
+  let shuttingDown = false;
+  let shutdownFn: ((signal: string) => Promise<void>) | null = null;
 
   const app = createDaemonApp({
     store,
@@ -57,6 +60,9 @@ async function main(): Promise<void> {
     sharingManager,
     remoteClientManager,
     getRemoteServerManager: () => remoteServerManager,
+    onRequestShutdown: () => {
+      if (shutdownFn) void shutdownFn('API_SHUTDOWN');
+    },
     startedAt,
     daemonMode: isServiceMode ? 'service' : 'standalone',
   });
@@ -102,7 +108,6 @@ async function main(): Promise<void> {
     void schedulerManager.runBootAutoStarts();
   }
 
-  let shuttingDown = false;
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -125,6 +130,7 @@ async function main(): Promise<void> {
     setTimeout(() => process.exit(0), 65000).unref();
   };
 
+  shutdownFn = shutdown;
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
   process.on('SIGHUP', () => void shutdown('SIGHUP'));

@@ -1,5 +1,6 @@
-import type { Server as HttpServer } from 'node:http';
+import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import type { Server as HttpsServer } from 'node:https';
+import crypto from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { AuthContext, Permission, WsEvent } from '@msm/shared';
 import type { RemoteSecurityGuard } from '../remote/securityGuard.js';
@@ -13,6 +14,41 @@ interface ConnectedClient {
 
 const MAX_REMOTE_SOCKETS_PER_IP = 5;
 
+function isAllowedLocalOrigin(origin: string | undefined): boolean {
+  if (!origin || origin === 'null' || origin.startsWith('file://')) return true;
+  try {
+    const parsed = new URL(origin);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function safeTokenMatch(a: string | null, b: string): boolean {
+  if (!a) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function extractWsClientIp(req: IncomingMessage, trustCfHeader: boolean): string {
+  const rawSocket = (req.socket.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+  const cfHeader = req.headers['cf-connecting-ip'];
+  if (
+    trustCfHeader &&
+    (rawSocket === '127.0.0.1' || rawSocket === '::1') &&
+    typeof cfHeader === 'string' &&
+    cfHeader.trim()
+  ) {
+    return cfHeader.trim();
+  }
+  return rawSocket;
+}
+
 export class WsHub {
   private localWss: WebSocketServer | null = null;
   private remoteWss: WebSocketServer | null = null;
@@ -24,16 +60,21 @@ export class WsHub {
     private readonly daemonMode: 'service' | 'standalone',
     private readonly sharingManager?: SharingManager,
     private readonly securityGuard?: RemoteSecurityGuard,
+    private readonly isCloudflareTunnelMode?: () => boolean,
   ) {}
 
   attach(server: HttpServer): void {
     this.localWss = new WebSocketServer({ server, path: '/ws' });
     this.localWss.on('connection', (ws, req) => {
+      if (!isAllowedLocalOrigin(req.headers.origin)) {
+        ws.close(4003, 'Forbidden Origin');
+        return;
+      }
       try {
         const url = new URL(req.url || '/', 'http://127.0.0.1');
         const token = url.searchParams.get('token');
         const allowNoToken = process.env.MSM_ALLOW_LOCAL_NO_TOKEN === '1';
-        if (!allowNoToken && token !== this.daemonToken) {
+        if (!allowNoToken && !safeTokenMatch(token, this.daemonToken)) {
           ws.close(4001, 'Unauthorized');
           return;
         }
@@ -66,7 +107,12 @@ export class WsHub {
     this.remoteWss = new WebSocketServer({ server, path: '/ws' });
 
     this.remoteWss.on('connection', (ws, req) => {
-      const ip = (req.socket.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+      const ip = extractWsClientIp(req, Boolean(this.isCloudflareTunnelMode?.()));
+
+      if (this.securityGuard && !this.securityGuard.isIpAllowed(ip)) {
+        ws.close(4003, 'Access denied');
+        return;
+      }
 
       if (this.securityGuard?.isIpBanned(ip)) {
         ws.close(4029, 'IP temporarily locked out');

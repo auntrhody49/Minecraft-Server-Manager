@@ -22,8 +22,10 @@ const DEV_UI_URL = process.env.MSM_DEV_URL || 'http://127.0.0.1:5173';
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let spawnedDaemon: ChildProcess | null = null;
+let activeDaemonPort: number = DEFAULT_PORT;
 let updater: AppUpdater | null = null;
 let isQuitting = false;
+let daemonShutdownDone = false;
 let minimizeToTray = true;
 let notifiedTrayOnce = false;
 
@@ -71,6 +73,64 @@ function readConfiguredPort(): number {
     // ignore
   }
   return DEFAULT_PORT;
+}
+
+function requestGracefulDaemonShutdown(port: number): Promise<void> {
+  if (!spawnedDaemon || spawnedDaemon.killed || daemonShutdownDone) {
+    return Promise.resolve();
+  }
+  daemonShutdownDone = true;
+  const proc = spawnedDaemon;
+  const token = readDaemonToken();
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      resolve();
+    };
+
+    proc.once('exit', finish);
+
+    // Wait up to 35 seconds for running Minecraft servers to flush chunks (`stop`) cleanly
+    const hardTimer = setTimeout(() => {
+      if (!proc.killed) {
+        try {
+          proc.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+      }
+      finish();
+    }, 35000);
+
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: '/api/daemon/shutdown',
+        method: 'POST',
+        headers: token ? { 'x-msm-token': token } : {},
+        timeout: 2000,
+      },
+      (res) => {
+        res.resume();
+      },
+    );
+    req.on('error', () => {
+      if (!proc.killed) {
+        try {
+          proc.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+      }
+      finish();
+    });
+    req.end();
+  });
 }
 
 function checkDaemonHealth(port: number): Promise<boolean> {
@@ -217,6 +277,25 @@ function createWindow(startMinimized: boolean): void {
     },
   });
 
+  // Lock window navigation so external URLs open in the OS default browser rather than hijacking the app
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (isSafeExternalUrl(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    const allowedDev = url.startsWith(DEV_UI_URL);
+    const allowedFile = url.startsWith('file://');
+    if (!allowedDev && !allowedFile) {
+      event.preventDefault();
+      if (isSafeExternalUrl(url)) {
+        void shell.openExternal(url);
+      }
+    }
+  });
+
   mainWindow.on('close', (event) => {
     if (!isQuitting && minimizeToTray) {
       event.preventDefault();
@@ -318,18 +397,19 @@ function registerIpc(port: number): void {
 
   ipcMain.handle('msm:open-notepadpp', async (_e, filePath: string, customExePath?: string) => {
     try {
-      if (!fs.existsSync(filePath)) {
+      if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
         return { ok: false, error: `File not found: ${filePath}` };
       }
       const nppExe = resolveNotepadPlusPlus(customExePath);
-      if (nppExe) {
-        const child = spawn(nppExe, [filePath], { detached: true, stdio: 'ignore' });
-        child.unref();
-        return { ok: true };
-      }
-      // Graceful fallback to OS default editor if Notepad++ isn't installed
-      const errMsg = await shell.openPath(filePath);
-      return errMsg ? { ok: false, error: errMsg } : { ok: true };
+      const editorExe = nppExe || 'notepad.exe';
+      // Always launch a dedicated text editor directly — NEVER use shell.openPath on scripts/executables!
+      const child = spawn(editorExe, [filePath], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+      });
+      child.unref();
+      return { ok: true };
     } catch (err) {
       return { ok: false, error: (err as Error).message };
     }
@@ -340,7 +420,9 @@ function registerIpc(port: number): void {
       if (!fs.existsSync(targetPath)) {
         return { ok: false, error: `Path not found: ${targetPath}` };
       }
-      if (highlightFile) {
+      const stat = fs.statSync(targetPath);
+      // Never call shell.openPath on a file (which would execute .bat/.exe); always reveal files in Explorer
+      if (highlightFile || stat.isFile()) {
         shell.showItemInFolder(targetPath);
         return { ok: true };
       }
@@ -405,6 +487,7 @@ if (!gotLock) {
 
   app.whenReady().then(async () => {
     const port = readConfiguredPort();
+    activeDaemonPort = port;
     await ensureDaemonRunning(port);
     updater = new AppUpdater(
       () => mainWindow,
@@ -412,13 +495,7 @@ if (!gotLock) {
         isQuitting = true;
         updater?.stop();
         const daemonPid = spawnedDaemon && !spawnedDaemon.killed ? spawnedDaemon.pid : undefined;
-        if (spawnedDaemon && !spawnedDaemon.killed) {
-          try {
-            spawnedDaemon.kill('SIGTERM');
-          } catch {
-            // ignore
-          }
-        }
+        void requestGracefulDaemonShutdown(activeDaemonPort);
         return { daemonPid };
       },
     );
@@ -429,11 +506,15 @@ if (!gotLock) {
     updater.startBackgroundChecks();
   });
 
-  app.on('before-quit', () => {
+  app.on('before-quit', (event) => {
     isQuitting = true;
     updater?.stop();
-    if (spawnedDaemon && !spawnedDaemon.killed) {
-      spawnedDaemon.kill('SIGTERM');
+    if (spawnedDaemon && !spawnedDaemon.killed && !daemonShutdownDone) {
+      event.preventDefault();
+      mainWindow?.hide();
+      void requestGracefulDaemonShutdown(activeDaemonPort).finally(() => {
+        app.quit();
+      });
     }
   });
 }

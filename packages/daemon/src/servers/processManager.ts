@@ -237,11 +237,24 @@ export class ProcessManager {
     const launch = server.launch;
     const args: string[] = [];
 
-    // If Forge/NeoForge uses @user_jvm_args.txt, keep RAM/flags synchronized cleanly or pass explicit flags
+    // If Forge/NeoForge uses @user_jvm_args.txt, load it first and then apply any explicit RAM overrides after it
     if (launch.useJvmArgsFile && fs.existsSync(path.join(server.path, 'user_jvm_args.txt'))) {
       args.push('@user_jvm_args.txt');
+      if (launch.maxRamMb && launch.maxRamMb > 0) {
+        const effectiveMin =
+          launch.minRamMb && launch.minRamMb > 0
+            ? Math.min(launch.minRamMb, launch.maxRamMb)
+            : launch.maxRamMb;
+        args.push(`-Xms${effectiveMin}M`, `-Xmx${launch.maxRamMb}M`);
+      }
     } else {
-      if (launch.minRamMb && launch.minRamMb > 0) args.push(`-Xms${launch.minRamMb}M`);
+      if (launch.minRamMb && launch.minRamMb > 0) {
+        const effectiveMin =
+          launch.maxRamMb && launch.maxRamMb > 0
+            ? Math.min(launch.minRamMb, launch.maxRamMb)
+            : launch.minRamMb;
+        args.push(`-Xms${effectiveMin}M`);
+      }
       if (launch.maxRamMb && launch.maxRamMb > 0) args.push(`-Xmx${launch.maxRamMb}M`);
     }
 
@@ -449,7 +462,8 @@ export class ProcessManager {
     if (!rt.proc || !rt.proc.stdin || !rt.proc.stdin.writable) {
       throw new Error('Server is not running.');
     }
-    const trimmed = command.trim();
+    // Strip embedded CR/LF so a single command call can never smuggle multiple console lines
+    const trimmed = command.replace(/[\r\n]+/g, ' ').trim();
     if (!trimmed) return;
     this.appendConsole(serverId, 'input', `> ${trimmed}`);
     rt.proc.stdin.write(`${trimmed}\n`);
@@ -556,7 +570,39 @@ export class ProcessManager {
     if (activeEntries.length === 0) return;
 
     const pidList = activeEntries.map((e) => e.pid).join(',');
-    const psScript = `$pids = @(${pidList}); Get-Process -Id $pids -ErrorAction SilentlyContinue | Select-Object Id, WorkingSet64, CPU | ConvertTo-Json -Compress`;
+    const psScript = `
+$roots = @(${pidList})
+$all = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId, ParentProcessId
+$procs = Get-Process -ErrorAction SilentlyContinue | Select-Object Id, WorkingSet64, CPU
+$byId = @{}
+foreach ($p in $procs) { $byId[$p.Id] = $p }
+$out = foreach ($r in $roots) {
+  $tree = New-Object System.Collections.Generic.HashSet[int]
+  [void]$tree.Add([int]$r)
+  $added = $true
+  while ($added) {
+    $added = $false
+    foreach ($row in $all) {
+      if ($tree.Contains([int]$row.ParentProcessId) -and -not $tree.Contains([int]$row.ProcessId)) {
+        [void]$tree.Add([int]$row.ProcessId)
+        $added = $true
+      }
+    }
+  }
+  $mem = [int64]0
+  $cpu = [double]0
+  $found = $false
+  foreach ($tid in $tree) {
+    if ($byId.ContainsKey($tid)) {
+      $found = $true
+      $mem += [int64]$byId[$tid].WorkingSet64
+      if ($null -ne $byId[$tid].CPU) { $cpu += [double]$byId[$tid].CPU }
+    }
+  }
+  if ($found) { [PSCustomObject]@{ Id = [int]$r; WorkingSet64 = $mem; CPU = $cpu } }
+}
+if ($out) { $out | ConvertTo-Json -Compress }
+`;
 
     execFile(
       'powershell.exe',

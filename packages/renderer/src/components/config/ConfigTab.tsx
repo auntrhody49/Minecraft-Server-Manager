@@ -49,6 +49,8 @@ export function ConfigTab({ server }: ConfigTabProps) {
 
   const [subTab, setSubTab] = useState<SubTab>('properties');
   const accent = server.ui.accentColor;
+  const isRemote = Boolean(server.remote?.isRemote);
+  const canPinProps = !isRemote || (server.remote?.permissions.includes('server.customize') ?? false);
 
   // --- server.properties state ---
   const [propEntries, setPropEntries] = useState<Record<string, string>>({});
@@ -108,8 +110,14 @@ export function ConfigTab({ server }: ConfigTabProps) {
       setConfigRaw(data.raw);
       setConfigParsed(data.parsed);
       setConfigParseErr(data.parseError);
+      const hasComments =
+        (entry.format === 'yaml' || entry.format === 'toml') &&
+        /^\s*#/m.test(data.raw);
       setConfigViewMode(
-        data.parsed && typeof data.parsed === 'object' && !Array.isArray(data.parsed)
+        !hasComments &&
+          data.parsed &&
+          typeof data.parsed === 'object' &&
+          !Array.isArray(data.parsed)
           ? 'visual'
           : 'raw',
       );
@@ -387,17 +395,19 @@ export function ConfigTab({ server }: ConfigTabProps) {
                         </div>
                         <div className="text-[11px] font-mono text-slate-500">{meta.key}</div>
                       </div>
-                      <button
-                        onClick={() => void togglePinProperty(meta.key)}
-                        title={isPinned ? 'Unpin from Dashboard' : 'Pin to Dashboard'}
-                        className={`p-1.5 rounded-lg border transition-colors shrink-0 ${
-                          isPinned
-                            ? 'bg-amber-500/15 border-amber-500/35 text-amber-300'
-                            : 'bg-white/[0.03] border-white/[0.07] text-slate-500 hover:text-slate-200'
-                        }`}
-                      >
-                        {isPinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
-                      </button>
+                      {canPinProps && (
+                        <button
+                          onClick={() => void togglePinProperty(meta.key)}
+                          title={isPinned ? 'Unpin from Dashboard' : 'Pin to Dashboard'}
+                          className={`p-1.5 rounded-lg border transition-colors shrink-0 ${
+                            isPinned
+                              ? 'bg-amber-500/15 border-amber-500/35 text-amber-300'
+                              : 'bg-white/[0.03] border-white/[0.07] text-slate-500 hover:text-slate-200'
+                          }`}
+                        >
+                          {isPinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
+                        </button>
+                      )}
                     </div>
 
                     <p className="text-[11px] text-slate-400 leading-snug">{meta.description}</p>
@@ -594,6 +604,13 @@ export function ConfigTab({ server }: ConfigTabProps) {
                 )}
 
                 {configViewMode === 'visual' &&
+                  (selectedConfig.format === 'yaml' || selectedConfig.format === 'toml') && (
+                    <div className="text-[11px] px-3 py-1.5 rounded-lg bg-sky-500/10 border border-sky-500/25 text-sky-200">
+                      Visual mode reformats {selectedConfig.format.toUpperCase()} structure cleanly on save. Switch to <strong>Raw Text</strong> if you want to preserve inline <code>#</code> comments.
+                    </div>
+                  )}
+
+                {configViewMode === 'visual' &&
                 configParsed &&
                 typeof configParsed === 'object' &&
                 !Array.isArray(configParsed) ? (
@@ -647,15 +664,22 @@ export function ConfigTab({ server }: ConfigTabProps) {
             </button>
           </div>
 
+          {isRemote && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-sky-500/10 border border-sky-500/25 text-xs text-sky-200">
+              Host execution paths (Java binary, JAR/script target, JVM flags, and PC boot auto-start) are locked by the host for security. You can adjust RAM limits, timeout, crash auto-restart, and display address.
+            </div>
+          )}
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-medium text-slate-300 mb-1.5">Launch Mode</label>
               <select
+                disabled={isRemote}
                 value={launchDraft.mode}
                 onChange={(e) =>
                   setLaunchDraft((l) => ({ ...l, mode: e.target.value as 'java-direct' | 'script' }))
                 }
-                className="w-full bg-[#090d16] border border-white/10 rounded-xl px-3 py-2 text-xs text-slate-100"
+                className="w-full bg-[#090d16] border border-white/10 rounded-xl px-3 py-2 text-xs text-slate-100 disabled:opacity-50"
               >
                 <option value="java-direct">Direct Java Mode (Recommended — headless &amp; no pause hang)</option>
                 <option value="script">Run Existing .bat / .ps1 Script</option>
@@ -681,11 +705,12 @@ export function ConfigTab({ server }: ConfigTabProps) {
                 <label className="block text-xs font-medium text-slate-300 mb-1.5">Java Executable</label>
                 <div className="flex gap-2">
                   <input
+                    disabled={isRemote}
                     value={launchDraft.javaPath}
                     onChange={(e) => setLaunchDraft((l) => ({ ...l, javaPath: e.target.value }))}
-                    className="flex-1 bg-[#090d16] border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-slate-100"
+                    className="flex-1 bg-[#090d16] border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-slate-100 disabled:opacity-50"
                   />
-                  {systemInfo && systemInfo.javaInstallations.length > 0 && (
+                  {!isRemote && systemInfo && systemInfo.javaInstallations.length > 0 && (
                     <select
                       value=""
                       onChange={(e) => {
@@ -757,12 +782,14 @@ export function ConfigTab({ server }: ConfigTabProps) {
                     Forge / NeoForge Args File
                   </label>
                   <input
+                    disabled={isRemote}
                     value={launchDraft.forgeArgsFile}
                     onChange={(e) => setLaunchDraft((l) => ({ ...l, forgeArgsFile: e.target.value }))}
-                    className="w-full bg-[#090d16] border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-slate-100"
+                    className="w-full bg-[#090d16] border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-slate-100 disabled:opacity-50"
                   />
                   <label className="flex items-center gap-2 mt-2 text-xs text-slate-300 cursor-pointer">
                     <input
+                      disabled={isRemote}
                       type="checkbox"
                       checked={Boolean(launchDraft.useJvmArgsFile)}
                       onChange={(e) =>
@@ -776,10 +803,11 @@ export function ConfigTab({ server }: ConfigTabProps) {
                 <div>
                   <label className="block text-xs font-medium text-slate-300 mb-1.5">Server JAR</label>
                   <input
+                    disabled={isRemote}
                     value={launchDraft.serverJar || ''}
                     onChange={(e) => setLaunchDraft((l) => ({ ...l, serverJar: e.target.value }))}
                     placeholder="fabric-server-launch.jar"
-                    className="w-full bg-[#090d16] border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-slate-100"
+                    className="w-full bg-[#090d16] border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-slate-100 disabled:opacity-50"
                   />
                 </div>
               )}
@@ -787,10 +815,11 @@ export function ConfigTab({ server }: ConfigTabProps) {
               <div>
                 <label className="block text-xs font-medium text-slate-300 mb-1.5">Extra JVM Flags</label>
                 <input
+                  disabled={isRemote}
                   value={jvmArgsText}
                   onChange={(e) => setJvmArgsText(e.target.value)}
                   placeholder="e.g. -XX:+UseG1GC -XX:+UnlockExperimentalVMOptions"
-                  className="w-full bg-[#090d16] border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-slate-100"
+                  className="w-full bg-[#090d16] border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-slate-100 disabled:opacity-50"
                 />
               </div>
             </div>
@@ -800,29 +829,32 @@ export function ConfigTab({ server }: ConfigTabProps) {
                 Launch Script (.bat / .ps1 relative to server folder)
               </label>
               <input
+                disabled={isRemote}
                 value={launchDraft.scriptPath || ''}
                 onChange={(e) => setLaunchDraft((l) => ({ ...l, scriptPath: e.target.value }))}
                 placeholder="start.bat"
-                className="w-full bg-[#090d16] border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-slate-100"
+                className="w-full bg-[#090d16] border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-slate-100 disabled:opacity-50"
               />
             </div>
           )}
 
           <div className="pt-3 border-t border-white/[0.07] space-y-2.5">
-            <label className="flex items-center justify-between gap-4 cursor-pointer">
-              <div>
-                <div className="text-xs font-semibold text-slate-100">Auto-start on PC Boot (Wake-on-LAN / Pre-Login)</div>
-                <div className="text-[11px] text-slate-400">
-                  Starts this server automatically before Windows login when the Boot Daemon service is installed.
+            {!isRemote && (
+              <label className="flex items-center justify-between gap-4 cursor-pointer">
+                <div>
+                  <div className="text-xs font-semibold text-slate-100">Auto-start on PC Boot (Wake-on-LAN / Pre-Login)</div>
+                  <div className="text-[11px] text-slate-400">
+                    Starts this server automatically before Windows login when the Boot Daemon service is installed.
+                  </div>
                 </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={autoStartOnBoot}
-                onChange={(e) => setAutoStartOnBoot(e.target.checked)}
-                className="w-4 h-4 accent-emerald-500"
-              />
-            </label>
+                <input
+                  type="checkbox"
+                  checked={autoStartOnBoot}
+                  onChange={(e) => setAutoStartOnBoot(e.target.checked)}
+                  className="w-4 h-4 accent-emerald-500"
+                />
+              </label>
+            )}
 
             <label className="flex items-center justify-between gap-4 cursor-pointer">
               <div>
@@ -910,23 +942,12 @@ function StructuredObjectEditor({
 
         if (Array.isArray(val)) {
           return (
-            <div
+            <ArrayFieldInput
               key={key}
-              className="bg-[#090d16]/60 border border-white/[0.05] rounded-lg px-3 py-2 space-y-1"
-            >
-              <div className="text-xs font-mono text-slate-300">{key} (list)</div>
-              <input
-                value={JSON.stringify(val)}
-                onChange={(e) => {
-                  try {
-                    onChange({ ...data, [key]: JSON.parse(e.target.value) });
-                  } catch {
-                    // Wait until valid JSON array
-                  }
-                }}
-                className="w-full bg-[#111827] border border-white/10 rounded px-2 py-1 text-xs font-mono text-slate-200"
-              />
-            </div>
+              label={key}
+              value={val}
+              onChange={(nextArr) => onChange({ ...data, [key]: nextArr })}
+            />
           );
         }
 
@@ -944,6 +965,54 @@ function StructuredObjectEditor({
           </div>
         );
       })}
+    </div>
+  );
+}
+
+function ArrayFieldInput({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: unknown[];
+  onChange: (next: unknown[]) => void;
+}) {
+  const [draftText, setDraftText] = useState(() => JSON.stringify(value));
+  const [invalid, setInvalid] = useState(false);
+
+  useEffect(() => {
+    setDraftText(JSON.stringify(value));
+    setInvalid(false);
+  }, [value]);
+
+  return (
+    <div className="bg-[#090d16]/60 border border-white/[0.05] rounded-lg px-3 py-2 space-y-1">
+      <div className="flex items-center justify-between">
+        <span className="text-xs font-mono text-slate-300">{label} (JSON array)</span>
+        {invalid && <span className="text-[10px] text-amber-400">Invalid JSON array</span>}
+      </div>
+      <input
+        value={draftText}
+        onChange={(e) => {
+          const text = e.target.value;
+          setDraftText(text);
+          try {
+            const parsed = JSON.parse(text);
+            if (Array.isArray(parsed)) {
+              setInvalid(false);
+              onChange(parsed);
+            } else {
+              setInvalid(true);
+            }
+          } catch {
+            setInvalid(true);
+          }
+        }}
+        className={`w-full bg-[#111827] border rounded px-2 py-1 text-xs font-mono text-slate-200 ${
+          invalid ? 'border-amber-500/50' : 'border-white/10'
+        }`}
+      />
     </div>
   );
 }

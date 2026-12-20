@@ -103,11 +103,35 @@ describe('Daemon REST API & WebSocket integration', () => {
     }
   });
 
-  it('exposes /api/health publicly and enforces token auth on protected routes', async () => {
+  it('exposes minimal /api/health, blocks untrusted web CORS origins, and escapes OAuth callback HTML', async () => {
     const health = await fetch(`${baseUrl}/api/health`);
     expect(health.status).toBe(200);
-    const healthBody = (await health.json()) as { ok: boolean };
+    const healthBody = (await health.json()) as { ok: boolean; dataDir?: string; pid?: number };
     expect(healthBody.ok).toBe(true);
+    expect(healthBody.dataDir).toBeUndefined();
+    expect(healthBody.pid).toBeUndefined();
+
+    // External websites must NOT receive Access-Control-Allow-Origin
+    const evilCors = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: 'https://evil-attacker.example' },
+    });
+    expect(evilCors.headers.get('access-control-allow-origin')).toBeNull();
+
+    // Localhost Vite dev origin IS allowed
+    const localCors = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: 'http://127.0.0.1:5173' },
+    });
+    expect(localCors.headers.get('access-control-allow-origin')).toBe('http://127.0.0.1:5173');
+
+    // Reflected XSS payload on OAuth callback must be HTML-escaped with strict CSP
+    const oauthRes = await fetch(
+      `${baseUrl}/api/cloud/gdrive/callback?error=${encodeURIComponent('<script>alert(1)</script>')}`,
+    );
+    expect(oauthRes.status).toBe(400);
+    expect(oauthRes.headers.get('content-security-policy')).toContain("default-src 'none'");
+    const oauthHtml = await oauthRes.text();
+    expect(oauthHtml).not.toContain('<script>alert(1)</script>');
+    expect(oauthHtml).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
 
     const unauth = await fetch(`${baseUrl}/api/servers`);
     expect(unauth.status).toBe(401);

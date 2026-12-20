@@ -90,6 +90,8 @@ export function CustomizableDashboard({
 
   const isRunning = state.status === 'running' || state.status === 'starting';
   const accent = server.ui.accentColor;
+  const isRemote = Boolean(server.remote?.isRemote);
+  const hasPerm = (perm: string) => !isRemote || (server.remote?.permissions.includes(perm as never) ?? false);
 
   useEffect(() => {
     setWidgets([...server.ui.widgets].sort((a, b) => a.order - b.order));
@@ -97,25 +99,31 @@ export function CustomizableDashboard({
 
   useEffect(() => {
     let active = true;
-    void api.getProperties(server.id).then((res) => {
-      if (active) {
-        setPropsEntries(res.entries);
-        setDirtyProps(false);
-      }
-    }).catch(() => {});
+    if (hasPerm('server.config')) {
+      void api.getProperties(server.id).then((res) => {
+        if (active) {
+          setPropsEntries(res.entries);
+          setDirtyProps(false);
+        }
+      }).catch(() => {});
+    }
 
-    void api.listBackups(server.id).then((res) => {
-      if (active) setBackups(res.backups);
-    }).catch(() => {});
+    if (hasPerm('server.backups')) {
+      void api.listBackups(server.id).then((res) => {
+        if (active) setBackups(res.backups);
+      }).catch(() => {});
+    }
 
-    void api.listSchedules(server.id).then((res) => {
-      if (active) setSchedules(res.tasks);
-    }).catch(() => {});
+    if (hasPerm('server.schedules')) {
+      void api.listSchedules(server.id).then((res) => {
+        if (active) setSchedules(res.tasks);
+      }).catch(() => {});
+    }
 
     return () => {
       active = false;
     };
-  }, [server.id, backupProgress?.phase]);
+  }, [server.id, backupProgress?.phase, isRemote]);
 
   const sortedWidgets = useMemo(
     () => [...widgets].sort((a, b) => a.order - b.order),
@@ -290,7 +298,7 @@ export function CustomizableDashboard({
                 {server.ui.quickCommands.map((cmd) => (
                   <button
                     key={cmd.id}
-                    disabled={!isRunning}
+                    disabled={!isRunning || !hasPerm('server.console')}
                     onClick={() => void runQuickCommand(cmd)}
                     title={cmd.command}
                     className="px-3 py-2 rounded-xl text-xs font-semibold border transition-all flex items-center gap-1.5 disabled:opacity-40 hover:brightness-110"
@@ -306,12 +314,14 @@ export function CustomizableDashboard({
                 ))}
               </div>
             )}
-            <button
-              onClick={() => onNavigateTab('customize')}
-              className="text-[11px] text-slate-400 hover:text-slate-200 underline underline-offset-4"
-            >
-              Customize buttons for {server.name} →
-            </button>
+            {hasPerm('server.customize') && (
+              <button
+                onClick={() => onNavigateTab('customize')}
+                className="text-[11px] text-slate-400 hover:text-slate-200 underline underline-offset-4"
+              >
+                Customize buttons for {server.name} →
+              </button>
+            )}
           </div>
         );
 
@@ -437,28 +447,32 @@ export function CustomizableDashboard({
                       </div>
                     </div>
                   </div>
-                  <button
-                    onClick={() =>
-                      void api
-                        .playerAction(server.id, { action: 'kick', target: p.name })
-                        .catch((err) =>
-                          pushToast({ level: 'error', title: 'Kick failed', message: (err as Error).message }),
-                        )
-                    }
-                    className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-300"
-                    title={`Kick ${p.name}`}
-                  >
-                    <UserMinus className="w-3.5 h-3.5" />
-                  </button>
+                  {hasPerm('server.players') && (
+                    <button
+                      onClick={() =>
+                        void api
+                          .playerAction(server.id, { action: 'kick', target: p.name })
+                          .catch((err) =>
+                            pushToast({ level: 'error', title: 'Kick failed', message: (err as Error).message }),
+                          )
+                      }
+                      className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-300"
+                      title={`Kick ${p.name}`}
+                    >
+                      <UserMinus className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               ))
             )}
-            <button
-              onClick={() => onNavigateTab('players')}
-              className="text-[11px] text-slate-400 hover:text-slate-200 underline underline-offset-4"
-            >
-              Manage whitelist, ops &amp; bans →
-            </button>
+            {hasPerm('server.players') && (
+              <button
+                onClick={() => onNavigateTab('players')}
+                className="text-[11px] text-slate-400 hover:text-slate-200 underline underline-offset-4"
+              >
+                Manage whitelist, ops &amp; bans →
+              </button>
+            )}
           </div>
         );
 
@@ -579,17 +593,19 @@ export function CustomizableDashboard({
                 {server.path}
               </span>
             </div>
-            <button
-              onClick={() =>
-                void openPathInExplorer(server.path).then((err) => {
-                  if (err) pushToast({ level: 'warning', title: err });
-                })
-              }
-              className="w-full mt-2 py-2 rounded-xl bg-white/[0.05] hover:bg-white/10 border border-white/10 text-slate-200 font-medium flex items-center justify-center gap-1.5"
-            >
-              <FolderOpen className="w-3.5 h-3.5" />
-              Open Folder in Explorer
-            </button>
+            {!isRemote && (
+              <button
+                onClick={() =>
+                  void openPathInExplorer(server.path).then((err) => {
+                    if (err) pushToast({ level: 'warning', title: err });
+                  })
+                }
+                className="w-full mt-2 py-2 rounded-xl bg-white/[0.05] hover:bg-white/10 border border-white/10 text-slate-200 font-medium flex items-center justify-center gap-1.5"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                Open Folder in Explorer
+              </button>
+            )}
           </div>
         );
     }
@@ -616,9 +632,28 @@ export function CustomizableDashboard({
     }
   };
 
-  const displayedWidgets = editLayout
+  const widgetPermOk = (id: DashboardWidgetId): boolean => {
+    if (!isRemote) return true;
+    switch (id) {
+      case 'console':
+        return hasPerm('server.console');
+      case 'quick-commands':
+        return hasPerm('server.console');
+      case 'pinned-config':
+        return hasPerm('server.config');
+      case 'backups':
+        return hasPerm('server.backups');
+      case 'schedules':
+        return hasPerm('server.schedules');
+      default:
+        return true;
+    }
+  };
+
+  const displayedWidgets = (editLayout
     ? sortedWidgets
-    : sortedWidgets.filter((w) => w.enabled);
+    : sortedWidgets.filter((w) => w.enabled)
+  ).filter((w) => widgetPermOk(w.id));
 
   return (
     <div className="space-y-4">
@@ -652,27 +687,29 @@ export function CustomizableDashboard({
               </button>
             </>
           ) : (
-            <>
-              <button
-                onClick={() => setEditLayout(true)}
-                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.04] hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1.5"
-              >
-                <Columns2 className="w-3.5 h-3.5" />
-                Edit Widgets
-              </button>
-              <button
-                onClick={() => onNavigateTab('customize')}
-                className="px-3 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5"
-                style={{
-                  backgroundColor: hexToRgba(accent, 0.12),
-                  borderColor: hexToRgba(accent, 0.32),
-                  color: accent,
-                }}
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                Customize Theme
-              </button>
-            </>
+            hasPerm('server.customize') && (
+              <>
+                <button
+                  onClick={() => setEditLayout(true)}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.04] hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1.5"
+                >
+                  <Columns2 className="w-3.5 h-3.5" />
+                  Edit Widgets
+                </button>
+                <button
+                  onClick={() => onNavigateTab('customize')}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5"
+                  style={{
+                    backgroundColor: hexToRgba(accent, 0.12),
+                    borderColor: hexToRgba(accent, 0.32),
+                    color: accent,
+                  }}
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Customize Theme
+                </button>
+              </>
+            )
           )}
         </div>
       </div>

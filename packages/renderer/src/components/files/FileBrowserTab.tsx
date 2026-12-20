@@ -309,13 +309,15 @@ export function FileBrowserTab({ server }: FileBrowserTabProps) {
             <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between gap-3">
               <div className="font-mono text-xs text-white truncate">{editingFile.relativePath}</div>
               <div className="flex items-center gap-2">
-                <button
-                  onClick={() => void openInNpp(editingFile.fullPath)}
-                  className="px-3 py-1.5 rounded-lg text-xs bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 flex items-center gap-1.5"
-                >
-                  <FileText className="w-3.5 h-3.5" />
-                  Open in Notepad++
-                </button>
+                {!server.remote && (
+                  <button
+                    onClick={() => void openInNpp(editingFile.fullPath)}
+                    className="px-3 py-1.5 rounded-lg text-xs bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 flex items-center gap-1.5"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    Open in Notepad++
+                  </button>
+                )}
                 <button
                   disabled={savingFile}
                   onClick={() => void handleSaveEdit()}

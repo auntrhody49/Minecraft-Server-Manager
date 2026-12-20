@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   parseServerProperties,
   serializeServerProperties,
@@ -121,11 +121,42 @@ describe('Server auto-detector (read-only)', () => {
 });
 
 describe('File browser safety & Mod toggling', () => {
-  it('blocks path traversal attempts outside server root', () => {
+  it('blocks path traversal and NTFS junction escapes outside server root', () => {
     const dir = makeTmpDir('msm-files-');
+    const outsideDir = makeTmpDir('msm-outside-');
+    fs.writeFileSync(path.join(outsideDir, 'secret.txt'), 'TOP_SECRET');
+
     expect(() => resolveSafeServerPath(dir, '..\\..\\Windows\\System32')).toThrow(/Access denied/i);
     expect(() => resolveSafeServerPath(dir, '../secret.txt')).toThrow(/Access denied/i);
     expect(resolveSafeServerPath(dir, 'config/test.toml')).toBe(path.join(dir, 'config', 'test.toml'));
+
+    // Create an NTFS directory junction inside server root pointing to outsideDir
+    // (or simulate realpath resolution when OS policy / sandbox forbids creating reparse points)
+    const junctionPath = path.join(dir, 'linked-outside');
+    let createdJunction = false;
+    try {
+      fs.symlinkSync(outsideDir, junctionPath, 'junction');
+      createdJunction = true;
+    } catch {
+      fs.mkdirSync(junctionPath, { recursive: true });
+    }
+
+    if (createdJunction) {
+      expect(() => resolveSafeServerPath(dir, 'linked-outside/secret.txt')).toThrow(/Access denied/i);
+    } else {
+      const origRealpath = fs.realpathSync.bind(fs);
+      const spy = vi.spyOn(fs, 'realpathSync').mockImplementation(((p: fs.PathLike) => {
+        if (path.resolve(String(p)).toLowerCase() === path.resolve(junctionPath).toLowerCase()) {
+          return outsideDir;
+        }
+        return origRealpath(p);
+      }) as typeof fs.realpathSync);
+      try {
+        expect(() => resolveSafeServerPath(dir, 'linked-outside/secret.txt')).toThrow(/Access denied/i);
+      } finally {
+        spy.mockRestore();
+      }
+    }
   });
 
   it('toggles .jar <-> .jar.disabled in place without moving directories', () => {

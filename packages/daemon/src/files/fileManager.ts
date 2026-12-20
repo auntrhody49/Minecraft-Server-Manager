@@ -29,21 +29,42 @@ const TEXT_EXTENSIONS = new Set([
 
 const MAX_READ_BYTES = 5 * 1024 * 1024; // 5 MB safety limit for in-app text preview/editor
 
+function isSubPathOrSame(childPath: string, parentPath: string): boolean {
+  const child = path.resolve(childPath).toLowerCase();
+  const parent = path.resolve(parentPath).toLowerCase();
+  const parentWithSep = parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`;
+  return child === parent || child.startsWith(parentWithSep);
+}
+
 /**
- * Guarantees a relative path stays strictly inside `serverRoot` (prevents `..` traversal).
+ * Guarantees a relative path stays strictly inside `serverRoot`
+ * (prevents both lexical `..` traversal AND NTFS junction / symlink escapes).
  */
 export function resolveSafeServerPath(serverRoot: string, relativePath = ''): string {
   const rootAbs = path.resolve(serverRoot);
   const cleaned = relativePath.replace(/^[/\\]+/, '');
   const resolved = path.resolve(rootAbs, cleaned);
-  const rootWithSep = rootAbs.endsWith(path.sep) ? rootAbs : `${rootAbs}${path.sep}`;
 
-  if (
-    resolved.toLowerCase() !== rootAbs.toLowerCase() &&
-    !resolved.toLowerCase().startsWith(rootWithSep.toLowerCase())
-  ) {
+  if (!isSubPathOrSame(resolved, rootAbs)) {
     throw new Error('Access denied: path escapes server directory.');
   }
+
+  if (fs.existsSync(rootAbs)) {
+    const realRoot = fs.realpathSync(rootAbs);
+    let probe = resolved;
+    while (!fs.existsSync(probe)) {
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+    if (fs.existsSync(probe)) {
+      const realProbe = fs.realpathSync(probe);
+      if (!isSubPathOrSame(realProbe, realRoot)) {
+        throw new Error('Access denied: symlink or junction escapes server directory.');
+      }
+    }
+  }
+
   return resolved;
 }
 

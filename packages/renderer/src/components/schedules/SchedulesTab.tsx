@@ -26,6 +26,7 @@ const CRON_PRESETS = [
 
 export function SchedulesTab({ server }: SchedulesTabProps) {
   const systemInfo = useAppStore((s) => s.systemInfo);
+  const scheduleTick = useAppStore((s) => s.scheduleTick[server.id] ?? 0);
   const refreshServers = useAppStore((s) => s.refreshServers);
   const setActiveView = useAppStore((s) => s.setActiveView);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -57,7 +58,7 @@ export function SchedulesTab({ server }: SchedulesTabProps) {
 
   useEffect(() => {
     void load();
-  }, [server.id]);
+  }, [server.id, scheduleTick]);
 
   useEffect(() => {
     if (!showCreate) return;
@@ -123,7 +124,8 @@ export function SchedulesTab({ server }: SchedulesTabProps) {
 
   return (
     <div className="space-y-5">
-      {/* Wake-on-LAN / Pre-Login Boot Auto-Start Card */}
+      {/* Wake-on-LAN / Pre-Login Boot Auto-Start Card (Local Host Only) */}
+      {!server.remote && (
       <div className="bg-[#0f1623] border border-white/[0.07] rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-start gap-3.5 max-w-2xl">
           <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
@@ -168,6 +170,7 @@ export function SchedulesTab({ server }: SchedulesTabProps) {
           {server.autoStartOnBoot ? 'Enabled on PC Boot ✓' : 'Enable Boot Auto-Start'}
         </button>
       </div>
+      )}
 
       {/* Scheduled Tasks Header */}
       <div className="flex items-center justify-between">

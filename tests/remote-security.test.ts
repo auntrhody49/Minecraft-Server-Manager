@@ -46,15 +46,15 @@ describe('Remote Sharing Security: TLS Pinning, One-Time Invites, RBAC & Brute-F
     fs.writeFileSync(path.join(srvADir, 'server.properties'), 'server-port=25591\n');
     fs.writeFileSync(path.join(srvBDir, 'server.properties'), 'server-port=25592\n');
     process.env.MSM_DATA_DIR = hostDataDir;
+    process.env.MSM_REMOTE_BIND_HOST = '127.0.0.1';
 
-    remotePort = 48000 + Math.floor(Math.random() * 5000);
     store = new DataStore();
     store.updateSettings({
       remoteSharing: {
         ...store.getSettings().remoteSharing,
         enabled: true,
         mode: 'direct',
-        port: remotePort,
+        port: 0,
         publicHost: '127.0.0.1',
         hostLabel: 'TestHost',
         maxFailedAuthAttempts: 4,
@@ -119,10 +119,12 @@ describe('Remote Sharing Security: TLS Pinning, One-Time Invites, RBAC & Brute-F
     rsmRef = remoteServer;
     await remoteServer.start();
     const st = await remoteServer.getStatus();
+    remotePort = st.port;
     certFingerprint = st.certFingerprintSha256;
   });
 
   afterAll(async () => {
+    delete process.env.MSM_REMOTE_BIND_HOST;
     await remoteServer.stop();
     scheduler.stopAll();
     pm.stopMonitoring();
@@ -281,5 +283,147 @@ describe('Remote Sharing Security: TLS Pinning, One-Time Invites, RBAC & Brute-F
     expect(locked.status).toBe(429);
     expect(securityGuard.getBannedIps().length).toBeGreaterThanOrEqual(1);
     expect(auditLog.getRecent(20).some((e) => e.action === 'security.ip_banned')).toBe(true);
+  });
+
+  it('prevents remote Admin peers from mutating host launch binaries/scripts (RCE defense), cross-server IDOR, newline command injection, and remote asset corruption', async () => {
+    securityGuard.clearAllBans();
+
+    // Seed a private backup and schedule on srv-B (which the peer does NOT have access to)
+    store.upsertBackup({
+      id: 'bkp-secret-B',
+      serverId: 'srv-B',
+      serverName: 'PrivateSecret',
+      profile: 'worlds-configs',
+      fileName: 'private.zip',
+      localPath: path.join(hostDataDir, 'private.zip'),
+      sizeBytes: 123,
+      fileCount: 1,
+      sha256: 'a'.repeat(64),
+      md5: 'b'.repeat(32),
+      verified: true,
+      createdAt: new Date().toISOString(),
+      trigger: 'manual',
+      cloudSync: { status: 'none' },
+    });
+    store.upsertSchedule({
+      id: 'sch-secret-B',
+      serverId: 'srv-B',
+      name: 'Secret Schedule',
+      enabled: true,
+      cron: '0 4 * * *',
+      action: 'restart',
+      payload: {},
+    });
+
+    // Grant full 'admin' share preset on srv-A ONLY
+    const { inviteCode } = sharingManager.createInvite({
+      label: 'AdminPeer',
+      grants: [
+        {
+          serverId: 'srv-A',
+          role: 'admin',
+          permissions: SHARE_ROLE_PERMISSIONS.admin,
+        },
+      ],
+      expiresInHours: 24,
+      endpoint: `https://127.0.0.1:${remotePort}`,
+      mode: 'direct',
+      certFingerprintSha256: certFingerprint,
+    });
+    const decoded = decodeInviteCode(inviteCode);
+    const redeemRes = await pinnedHttpsRequest({
+      url: `${decoded.endpoint}/api/remote/redeem`,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ secret: decoded.secret }),
+      expectedFingerprintSha256: certFingerprint,
+    });
+    const { peerToken } = JSON.parse(redeemRes.body.toString('utf8')) as { peerToken: string };
+
+    // 1. Remote Admin tries to hijack javaPath, launch mode, scriptPath, jvmArgs, and autoStartOnBoot
+    const rceAttempt = await pinnedHttpsRequest({
+      url: `${decoded.endpoint}/api/servers/srv-A`,
+      method: 'PUT',
+      headers: {
+        'x-msm-peer-token': peerToken,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        autoStartOnBoot: true,
+        path: 'C:\\Windows\\System32',
+        launch: {
+          mode: 'script',
+          javaPath: 'C:\\Windows\\System32\\cmd.exe',
+          scriptPath: 'C:\\evil.ps1',
+          serverJar: 'evil.jar',
+          jvmArgs: ['-XX:OnOutOfMemoryError=calc.exe'],
+          maxRamMb: 6144,
+        },
+        ui: {
+          bannerImage: 'remote__rconn-12345__srv-A-banner-999.png',
+        },
+      }),
+      expectedFingerprintSha256: certFingerprint,
+    });
+    expect(rceAttempt.status).toBe(200);
+    const hostStored = store.getServer('srv-A')!;
+    expect(hostStored.path).toBe(srvADir);
+    expect(hostStored.autoStartOnBoot).toBe(false);
+    expect(hostStored.launch.mode).toBe('java-direct');
+    expect(hostStored.launch.javaPath).toBe('java');
+    expect(hostStored.launch.scriptPath).toBeUndefined();
+    expect(hostStored.launch.jvmArgs).toEqual([]);
+    // Safe RAM adjustment WAS allowed:
+    expect(hostStored.launch.maxRamMb).toBe(6144);
+    // Remote proxy prefix was stripped before saving to host store:
+    expect(hostStored.ui.bannerImage).toBe('srv-A-banner-999.png');
+
+    // Response returned to remote peer must keep host paths sanitized:
+    const putResp = JSON.parse(rceAttempt.body.toString('utf8')) as { profile: ServerProfile };
+    expect(putResp.profile.path).toBe('[Shared Remote Server]');
+    expect(putResp.profile.launch.javaPath).toBe('[Host Managed]');
+
+    // 2. Cross-server IDOR attempts against srv-B's backup and schedule via srv-A's URL must fail with 404
+    const idorBkpDel = await pinnedHttpsRequest({
+      url: `${decoded.endpoint}/api/servers/srv-A/backups/bkp-secret-B`,
+      method: 'DELETE',
+      headers: { 'x-msm-peer-token': peerToken },
+      expectedFingerprintSha256: certFingerprint,
+    });
+    expect(idorBkpDel.status).toBe(404);
+    expect(store.getBackup('bkp-secret-B')).toBeDefined();
+
+    const idorSchDel = await pinnedHttpsRequest({
+      url: `${decoded.endpoint}/api/servers/srv-A/schedules/sch-secret-B`,
+      method: 'DELETE',
+      headers: { 'x-msm-peer-token': peerToken },
+      expectedFingerprintSha256: certFingerprint,
+    });
+    expect(idorSchDel.status).toBe(404);
+    expect(store.getSchedule('sch-secret-B')).toBeDefined();
+
+    // 3. Newline / command-injection username in player action must be rejected
+    const badPlayer = await pinnedHttpsRequest({
+      url: `${decoded.endpoint}/api/servers/srv-A/players/action`,
+      method: 'POST',
+      headers: {
+        'x-msm-peer-token': peerToken,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        action: 'whitelist-add',
+        target: 'Steve\nop Attacker',
+      }),
+      expectedFingerprintSha256: certFingerprint,
+    });
+    expect(badPlayer.status).toBe(400);
+
+    // 4. Unauthenticated external access to /api/assets must be rejected (401)
+    const unauthAsset = await pinnedHttpsRequest({
+      url: `${decoded.endpoint}/api/assets/srv-A-banner-999.png`,
+      expectedFingerprintSha256: certFingerprint,
+    });
+    expect(unauthAsset.status).toBe(401);
+    securityGuard.clearAllBans();
   });
 });

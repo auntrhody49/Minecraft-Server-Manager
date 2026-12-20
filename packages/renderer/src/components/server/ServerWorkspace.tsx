@@ -393,17 +393,29 @@ export function ServerWorkspace({
                 onNavigateTab={onTabChange}
               />
             )}
-            {activeTab === 'console' && (
+            {activeTab === 'console' && hasPerm('server.console') && (
               <ConsoleView serverId={server.id} accentColor={accent} isRunning={isRunning} />
             )}
-            {activeTab === 'config' && <ConfigTab server={server} />}
-            {activeTab === 'players' && <PlayersTab server={server} state={state} />}
-            {activeTab === 'mods' && <ModsTab server={server} state={state} />}
-            {activeTab === 'files' && <FileBrowserTab server={server} />}
-            {activeTab === 'backups' && <BackupsTab server={server} state={state} />}
-            {activeTab === 'schedules' && <SchedulesTab server={server} />}
+            {activeTab === 'config' && hasPerm('server.config') && <ConfigTab server={server} />}
+            {activeTab === 'players' && hasPerm('server.players') && (
+              <PlayersTab server={server} state={state} />
+            )}
+            {activeTab === 'mods' && hasPerm('server.mods') && (
+              <ModsTab server={server} state={state} />
+            )}
+            {activeTab === 'files' && hasPerm('server.files') && (
+              <FileBrowserTab server={server} />
+            )}
+            {activeTab === 'backups' && hasPerm('server.backups') && (
+              <BackupsTab server={server} state={state} />
+            )}
+            {activeTab === 'schedules' && hasPerm('server.schedules') && (
+              <SchedulesTab server={server} />
+            )}
             {activeTab === 'sharing' && !isRemote && <SharingTab server={server} />}
-            {activeTab === 'customize' && <CustomizeTab server={server} />}
+            {activeTab === 'customize' && hasPerm('server.customize') && (
+              <CustomizeTab server={server} />
+            )}
           </div>
         </div>
       </div>

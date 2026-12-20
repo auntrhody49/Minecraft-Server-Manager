@@ -34,6 +34,7 @@ interface AppStore {
   states: Record<string, ServerRuntimeState>;
   consoles: Record<string, ConsoleLine[]>;
   backupProgress: Record<string, BackupProgressEvent>;
+  scheduleTick: Record<string, number>;
   settings: AppSettings | null;
   systemInfo: SystemInfoResponse | null;
   activeView: ActiveView;
@@ -68,6 +69,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   states: {},
   consoles: {},
   backupProgress: {},
+  scheduleTick: {},
   settings: null,
   systemInfo: null,
   activeView: { kind: 'hub' },
@@ -284,6 +286,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
               break;
             case 'servers:changed':
               void get().refreshServers();
+              break;
+            case 'schedule:updated':
+              set((s) => ({
+                scheduleTick: {
+                  ...s.scheduleTick,
+                  [event.serverId]: (s.scheduleTick[event.serverId] ?? 0) + 1,
+                },
+              }));
               break;
             case 'toast':
               get().pushToast({

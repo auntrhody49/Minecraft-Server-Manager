@@ -57,6 +57,8 @@ export function BackupsTab({ server, state }: BackupsTabProps) {
   const [restoreConfirm, setRestoreConfirm] = useState('');
   const [restoring, setRestoring] = useState(false);
 
+  const isRemote = Boolean(server.remote?.isRemote);
+  const canEditServerConfig = !isRemote || (server.remote?.permissions.includes('server.config') ?? false);
   const accent = server.ui.accentColor;
   const isStopped = state.status === 'stopped' || state.status === 'crashed';
   const cloudProvider = settings?.cloud.provider ?? 'none';
@@ -195,14 +197,16 @@ export function BackupsTab({ server, state }: BackupsTabProps) {
               Maximum-Caution Local Backup Engine
             </div>
             <div className="flex items-center gap-1.5">
-              <button
-                onClick={() => setShowSettings((v) => !v)}
-                className="px-2.5 py-1 rounded-lg text-xs bg-white/[0.05] hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1"
-              >
-                <Settings2 className="w-3.5 h-3.5" />
-                Backup Settings
-              </button>
-              {backupDir && (
+              {canEditServerConfig && (
+                <button
+                  onClick={() => setShowSettings((v) => !v)}
+                  className="px-2.5 py-1 rounded-lg text-xs bg-white/[0.05] hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1"
+                >
+                  <Settings2 className="w-3.5 h-3.5" />
+                  Backup Settings
+                </button>
+              )}
+              {backupDir && !isRemote && (
                 <button
                   onClick={() =>
                     void openPathInExplorer(backupDir).then((err) => {
@@ -276,15 +280,21 @@ export function BackupsTab({ server, state }: BackupsTabProps) {
               <Cloud className="w-4 h-4" />
               Google Drive Cloud Backup
             </div>
-            <button
-              onClick={() => setActiveView({ kind: 'settings' })}
-              className="text-[11px] text-slate-400 hover:text-white underline underline-offset-4"
-            >
-              Configure
-            </button>
+            {!isRemote && (
+              <button
+                onClick={() => setActiveView({ kind: 'settings' })}
+                className="text-[11px] text-slate-400 hover:text-white underline underline-offset-4"
+              >
+                Configure
+              </button>
+            )}
           </div>
 
-          {cloudProvider === 'none' ? (
+          {isRemote ? (
+            <div className="text-xs text-slate-400 space-y-1.5">
+              <p>Cloud backup credentials and off-site retention are managed directly on the host PC ({server.remote?.hostLabel}).</p>
+            </div>
+          ) : cloudProvider === 'none' ? (
             <div className="text-xs text-slate-400 space-y-2">
               <p>Connect Google Drive via Native API (resumable multi-GB uploads), Google Drive Desktop folder mirror, or rclone.</p>
               <button
@@ -349,27 +359,29 @@ export function BackupsTab({ server, state }: BackupsTabProps) {
             </button>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs text-slate-300 mb-1">
-                Custom Backup Root (leave empty to use global: {settings?.backupRootDir})
-              </label>
-              <div className="flex gap-2">
-                <input
-                  value={customDir}
-                  onChange={(e) => setCustomDir(e.target.value)}
-                  placeholder={settings?.backupRootDir || 'C:\\MinecraftBackups'}
-                  className="flex-1 bg-[#090d16] border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-slate-100"
-                />
-                {window.msmDesktop && (
-                  <button
-                    onClick={() => void pickCustomBackupDir()}
-                    className="px-3 py-2 rounded-xl text-xs bg-white/[0.06] hover:bg-white/10 text-slate-200 border border-white/10"
-                  >
-                    Browse...
-                  </button>
-                )}
+            {!isRemote && (
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">
+                  Custom Backup Root (leave empty to use global: {settings?.backupRootDir})
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    value={customDir}
+                    onChange={(e) => setCustomDir(e.target.value)}
+                    placeholder={settings?.backupRootDir || 'C:\\MinecraftBackups'}
+                    className="flex-1 bg-[#090d16] border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-slate-100"
+                  />
+                  {window.msmDesktop && (
+                    <button
+                      onClick={() => void pickCustomBackupDir()}
+                      className="px-3 py-2 rounded-xl text-xs bg-white/[0.06] hover:bg-white/10 text-slate-200 border border-white/10"
+                    >
+                      Browse...
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
+            )}
             <div>
               <label className="block text-xs text-slate-300 mb-1">
                 Local Retention Count (never prunes last backup or pre-restore snapshots)

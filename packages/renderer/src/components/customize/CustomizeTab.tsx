@@ -68,19 +68,27 @@ export function CustomizeTab({ server }: CustomizeTabProps) {
   const iconFileRef = useRef<HTMLInputElement>(null);
   const bannerFileRef = useRef<HTMLInputElement>(null);
 
+  const isRemote = Boolean(server.remote?.isRemote);
+  const canEditServerIdentity =
+    !isRemote || (server.remote?.permissions.includes('server.config') ?? false);
   const bannerImgUrl = ui.bannerType === 'image' ? getAssetUrl(ui.bannerImage) : undefined;
 
   const saveChanges = async () => {
     setSaving(true);
     try {
-      await api.updateServer(server.id, {
-        name: name.trim() || server.name,
-        description,
-        ui: {
-          ...ui,
-          group: ui.group?.trim() || undefined,
-        },
-      });
+      const nextUi = {
+        ...ui,
+        group: ui.group?.trim() || undefined,
+      };
+      if (canEditServerIdentity) {
+        await api.updateServer(server.id, {
+          name: name.trim() || server.name,
+          description,
+          ui: nextUi,
+        });
+      } else {
+        await api.updateServerUi(server.id, nextUi);
+      }
       await refreshServers();
       savePulse.trigger();
       pushToast({ level: 'success', title: `Custom UI saved for ${name}` });
@@ -95,7 +103,17 @@ export function CustomizeTab({ server }: CustomizeTabProps) {
     if (!file) return;
     try {
       const res = await api.uploadUiAsset(server.id, kind, file);
-      setUi((prev) => ({ ...prev, ...res.ui }));
+      const patchedUi = { ...res.ui };
+      if (server.remote) {
+        const prefix = `remote__${server.remote.connectionId}__`;
+        if (patchedUi.iconImage && !patchedUi.iconImage.startsWith('remote__')) {
+          patchedUi.iconImage = `${prefix}${patchedUi.iconImage}`;
+        }
+        if (patchedUi.bannerImage && !patchedUi.bannerImage.startsWith('remote__')) {
+          patchedUi.bannerImage = `${prefix}${patchedUi.bannerImage}`;
+        }
+      }
+      setUi((prev) => ({ ...prev, ...patchedUi }));
       await refreshServers();
       pushToast({
         level: 'success',
@@ -132,6 +150,22 @@ export function CustomizeTab({ server }: CustomizeTabProps) {
   };
 
   const handleUnregister = async () => {
+    if (server.remote) {
+      const ok = window.confirm(
+        `Disconnect from shared host "${server.remote.hostLabel}"?\n\nYou can reconnect later only if the host sends a new invite code.`,
+      );
+      if (!ok) return;
+      try {
+        await api.removeRemoteConnection(server.remote.connectionId);
+        await refreshServers();
+        setActiveView({ kind: 'hub' });
+        pushToast({ level: 'info', title: `Disconnected from ${server.remote.hostLabel}` });
+      } catch (err) {
+        pushToast({ level: 'error', title: 'Disconnect failed', message: (err as Error).message });
+      }
+      return;
+    }
+
     const ok = window.confirm(
       `Remove "${server.name}" from Minecraft Server Manager?\n\nYour files in ${server.path} will NOT be modified or deleted.`,
     );
@@ -408,9 +442,10 @@ export function CustomizeTab({ server }: CustomizeTabProps) {
           <div>
             <label className="block text-xs text-slate-300 mb-1">Display Name</label>
             <input
+              disabled={!canEditServerIdentity}
               value={name}
               onChange={(e) => setName(e.target.value)}
-              className="w-full bg-[#090d16]/80 border border-white/10 rounded-xl px-3 py-2 text-xs text-white"
+              className="w-full bg-[#090d16]/80 border border-white/10 rounded-xl px-3 py-2 text-xs text-white disabled:opacity-50"
             />
           </div>
           <div>
@@ -425,10 +460,11 @@ export function CustomizeTab({ server }: CustomizeTabProps) {
           <div>
             <label className="block text-xs text-slate-300 mb-1">Short Tagline</label>
             <input
+              disabled={!canEditServerIdentity}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              placeholder="e.g. Forge 1.20.1 Horror Modpack"
-              className="w-full bg-[#090d16]/80 border border-white/10 rounded-xl px-3 py-2 text-xs text-white"
+              placeholder="e.g. Forge 1.20.1 Modpack"
+              className="w-full bg-[#090d16]/80 border border-white/10 rounded-xl px-3 py-2 text-xs text-white disabled:opacity-50"
             />
           </div>
         </div>
@@ -621,20 +657,28 @@ export function CustomizeTab({ server }: CustomizeTabProps) {
         </div>
       </div>
 
-      {/* Safe Unregister */}
+      {/* Safe Unregister / Disconnect Shared Host */}
       <div className="bg-rose-500/10 backdrop-blur-md border border-rose-500/25 rounded-2xl p-5 flex items-center justify-between gap-4">
         <div>
-          <div className="text-xs font-bold text-rose-300">Remove Server from Manager</div>
+          <div className="text-xs font-bold text-rose-300">
+            {server.remote ? `Disconnect Shared Host (${server.remote.hostLabel})` : 'Remove Server from Manager'}
+          </div>
           <div className="text-[11px] text-slate-400 mt-0.5">
-            Only removes this server profile from Minecraft Server Manager. Your folder at{' '}
-            <code className="text-slate-300">{server.path}</code> is never touched or deleted.
+            {server.remote ? (
+              <>Removes this remote connection from your desktop app without affecting the host server.</>
+            ) : (
+              <>
+                Only removes this server profile from Minecraft Server Manager. Your folder at{' '}
+                <code className="text-slate-300">{server.path}</code> is never touched or deleted.
+              </>
+            )}
           </div>
         </div>
         <button
           onClick={() => void handleUnregister()}
           className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 shrink-0"
         >
-          Remove Profile
+          {server.remote ? 'Disconnect Host' : 'Remove Profile'}
         </button>
       </div>
     </div>

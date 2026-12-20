@@ -45,6 +45,15 @@ $Settings = New-ScheduledTaskSettingsSet `
     -RestartInterval (New-TimeSpan -Minutes 1) `
     -MultipleInstances IgnoreNew
 
+# Ensure %ProgramData%\MinecraftServerManager exists with hardened ACLs:
+# Full Control for SYSTEM, Administrators, and the installing user; no read inheritance for unprivileged other local accounts.
+$DataDir = Join-Path ($env:ProgramData) 'MinecraftServerManager'
+if (-not (Test-Path $DataDir)) {
+    New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+}
+$CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+& icacls.exe $DataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "${CurrentUser}:(OI)(CI)F" | Out-Null
+
 Register-ScheduledTask `
     -TaskName $TaskName `
     -Action $Action `

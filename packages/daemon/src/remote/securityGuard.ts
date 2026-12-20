@@ -61,6 +61,13 @@ export class RemoteSecurityGuard {
     return list;
   }
 
+  isIpAllowed(ip: string): boolean {
+    const cfg = this.getConfig();
+    const allowlist = cfg.ipAllowlist.map((s) => s.trim()).filter(Boolean);
+    if (allowlist.length === 0) return true;
+    return allowlist.includes(ip);
+  }
+
   isIpBanned(ip: string): boolean {
     const rec = this.failures.get(ip);
     if (!rec?.bannedUntil) return false;

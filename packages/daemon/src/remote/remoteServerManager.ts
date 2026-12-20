@@ -57,7 +57,7 @@ export class RemoteServerManager {
       {
         cert: cert.certPem,
         key: cert.keyPem,
-        minVersion: 'TLSv1.2',
+        minVersion: cfg.mode === 'direct' ? 'TLSv1.3' : 'TLSv1.2',
       },
       (req, res) => {
         // Mark request as coming from the external Remote Sharing port so local owner token is NEVER accepted
@@ -68,7 +68,9 @@ export class RemoteServerManager {
       },
     );
 
-    const bindAddr = cfg.mode === 'cloudflare-tunnel' ? '127.0.0.1' : '0.0.0.0';
+    const bindAddr =
+      process.env.MSM_REMOTE_BIND_HOST ||
+      (cfg.mode === 'cloudflare-tunnel' ? '127.0.0.1' : '0.0.0.0');
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
       server.listen(cfg.port, bindAddr, () => {
@@ -77,8 +79,9 @@ export class RemoteServerManager {
       });
     });
 
+    const addr = server.address();
     this.httpsServer = server;
-    this.listeningPort = cfg.port;
+    this.listeningPort = typeof addr === 'object' && addr ? addr.port : cfg.port;
     this.wsHub.attachRemote(server);
 
     if (cfg.mode === 'cloudflare-tunnel') {

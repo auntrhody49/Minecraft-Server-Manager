@@ -90,8 +90,101 @@ export interface DaemonServices {
   sharingManager: SharingManager;
   remoteClientManager: RemoteClientManager;
   getRemoteServerManager: () => RemoteServerManager | null;
+  onRequestShutdown?: () => void;
   startedAt: string;
   daemonMode: 'service' | 'standalone';
+}
+
+function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isAllowedCorsOrigin(origin: string | undefined): boolean {
+  if (!origin || origin === 'null' || origin.startsWith('file://')) return true;
+  try {
+    const parsed = new URL(origin);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === '127.0.0.1' ||
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '[::1]')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasValidRasterImageSignature(buf: Buffer, ext: string): boolean {
+  if (buf.length < 12) return false;
+  if (ext === '.png') {
+    return (
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47
+    );
+  }
+  if (ext === '.jpg' || ext === '.jpeg') {
+    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (ext === '.gif') {
+    const hdr = buf.subarray(0, 6).toString('ascii');
+    return hdr === 'GIF87a' || hdr === 'GIF89a';
+  }
+  if (ext === '.webp') {
+    return (
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  return false;
+}
+
+function stripRemoteAssetPrefix(assetName?: string): string | undefined {
+  if (!assetName) return assetName;
+  const match = /^remote__[^_]+__(.+)$/.exec(assetName);
+  return match?.[1] ?? assetName;
+}
+
+function sanitizeUiAssetNames<T extends Partial<ServerUiConfig>>(ui: T): T {
+  const next = { ...ui };
+  if (typeof next.iconImage === 'string') {
+    next.iconImage = stripRemoteAssetPrefix(next.iconImage);
+  }
+  if (typeof next.bannerImage === 'string') {
+    next.bannerImage = stripRemoteAssetPrefix(next.bannerImage);
+  }
+  return next;
+}
+
+function sanitizeServerProfileForPeer(
+  s: ServerProfile,
+  grant?: PeerServerGrant,
+): ServerProfile & { grantedPermissions?: PeerServerGrant['permissions']; grantedRole?: PeerServerGrant['role'] } {
+  return {
+    ...s,
+    path: '[Shared Remote Server]',
+    launch: {
+      ...s.launch,
+      javaPath: '[Host Managed]',
+      scriptPath: s.launch.scriptPath ? path.basename(s.launch.scriptPath) : undefined,
+    },
+    backupSettings: {
+      ...s.backupSettings,
+      customDir: undefined,
+    },
+    ...(grant
+      ? {
+          grantedPermissions: grant.permissions,
+          grantedRole: grant.role,
+        }
+      : {}),
+  };
 }
 
 function getParam(req: Request, key: string): string {
@@ -123,13 +216,24 @@ export function createDaemonApp(services: DaemonServices): express.Express {
     sharingManager,
     remoteClientManager,
     getRemoteServerManager,
+    onRequestShutdown,
     startedAt,
     daemonMode,
   } = services;
 
   const app = express();
   app.disable('x-powered-by');
-  app.use(cors({ origin: true }));
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (isAllowedCorsOrigin(origin)) {
+          callback(null, true);
+        } else {
+          callback(null, false);
+        }
+      },
+    }),
+  );
 
   // Capture raw body for transparent remote proxying when needed
   app.use(
@@ -173,19 +277,11 @@ export function createDaemonApp(services: DaemonServices): express.Express {
 
   // --- Public Endpoints ---
   app.get('/api/health', (req: AuthedRequest, res) => {
-    if (req.isRemoteListener) {
-      // Minimal response on external port — never leak local paths or PID
-      res.json({ ok: true, name: 'Minecraft Server Manager', version: '1.1.0' });
-      return;
-    }
+    // Keep unauthenticated health minimal on all listeners so local filesystem paths or PIDs never leak
     res.json({
       ok: true,
-      name: 'Minecraft Server Manager Daemon',
+      name: req.isRemoteListener ? 'Minecraft Server Manager' : 'Minecraft Server Manager Daemon',
       version: '1.1.0',
-      pid: process.pid,
-      mode: daemonMode,
-      startedAt,
-      dataDir: getDataDir(),
     });
   });
 
@@ -227,11 +323,14 @@ export function createDaemonApp(services: DaemonServices): express.Express {
     const state = getQueryString(req, 'state');
     const oauthErr = getQueryString(req, 'error');
 
+    res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'");
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
     if (oauthErr) {
       res.status(400).send(`
         <html><body style="font-family:Segoe UI,sans-serif;background:#0f172a;color:#f8fafc;padding:40px;">
           <h2>Google Drive Authorization Cancelled</h2>
-          <p>Error: ${oauthErr}</p>
+          <p>Error: ${escapeHtml(oauthErr)}</p>
           <p>You can close this tab and return to Minecraft Server Manager.</p>
         </body></html>`);
       return;
@@ -254,22 +353,40 @@ export function createDaemonApp(services: DaemonServices): express.Express {
         <html><body style="font-family:Segoe UI,sans-serif;background:#0b1120;color:#f8fafc;padding:48px;text-align:center;">
           <div style="max-width:480px;margin:0 auto;background:#111827;border:1px solid #10b981;border-radius:16px;padding:32px;">
             <h2 style="color:#10b981;margin-top:0;">Google Drive Connected!</h2>
-            <p style="color:#cbd5e1;">Signed in as <strong>${result.email ?? 'your Google account'}</strong>.</p>
+            <p style="color:#cbd5e1;">Signed in as <strong>${escapeHtml(result.email ?? 'your Google account')}</strong>.</p>
             <p style="color:#94a3b8;font-size:14px;">You can close this browser tab and return to Minecraft Server Manager.</p>
           </div>
         </body></html>`);
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       res.status(500).send(`
         <html><body style="font-family:Segoe UI,sans-serif;background:#0f172a;color:#f8fafc;padding:40px;">
           <h2 style="color:#ef4444;">Google Drive Connection Failed</h2>
-          <p>${err instanceof Error ? err.message : String(err)}</p>
+          <p>${escapeHtml(msg)}</p>
         </body></html>`);
     }
   });
 
   // Assets (server custom icons & banners — supports local assets + pinned-TLS remote asset proxy)
   app.get('/api/assets/:fileName', async (req: AuthedRequest, res) => {
+    // Require valid peer authentication whenever accessed over the external remote TLS port
+    if (req.isRemoteListener) {
+      const ctx = authProvider.authenticate(req);
+      if (!ctx || !authProvider.hasPermission(ctx, 'server.view')) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+    }
+
     const safeName = path.basename(getParam(req, 'fileName'));
+    const ext = path.extname(safeName).toLowerCase();
+    if (!['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext)) {
+      res.status(400).json({ error: 'Unsupported asset type' });
+      return;
+    }
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'");
 
     // Transparent remote banner/icon proxy (local desktop only!)
     if (!req.isRemoteListener && safeName.startsWith('remote__')) {
@@ -424,6 +541,13 @@ export function createDaemonApp(services: DaemonServices): express.Express {
       res.json({ ok: true, status });
     } catch (err) {
       sendError(res, err, 500);
+    }
+  });
+
+  app.post('/api/daemon/shutdown', localOnly, can('admin.settings'), (_req, res) => {
+    res.json({ ok: true });
+    if (onRequestShutdown) {
+      setTimeout(() => onRequestShutdown(), 50);
     }
   });
 
@@ -593,27 +717,9 @@ export function createDaemonApp(services: DaemonServices): express.Express {
         const states = await Promise.all(
           allowed.map((s) => processManager.getRuntimeState(s.id)),
         );
-        const sanitizedProfiles = allowed.map((s) => {
-          const g = grantMap.get(s.id)!;
-          const canConfig = g.permissions.includes('server.config');
-          return {
-            ...s,
-            path: '[Shared Remote Server]',
-            launch: canConfig
-              ? s.launch
-              : {
-                  ...s.launch,
-                  javaPath: '[Host Managed]',
-                  scriptPath: undefined,
-                },
-            backupSettings: {
-              ...s.backupSettings,
-              customDir: undefined,
-            },
-            grantedPermissions: g.permissions,
-            grantedRole: g.role,
-          };
-        });
+        const sanitizedProfiles = allowed.map((s) =>
+          sanitizeServerProfileForPeer(s, grantMap.get(s.id)),
+        );
         res.json({ profiles: sanitizedProfiles, states });
         return;
       }
@@ -712,13 +818,14 @@ export function createDaemonApp(services: DaemonServices): express.Express {
       const localOnlyIds = serverIds.filter((id) => !parseVirtualRemoteServerId(id));
       const profiles = store.reorderServers(localOnlyIds);
       wsHub.broadcast({ type: 'servers:changed' });
-      res.json({ profiles });
+      const remoteProfiles = remoteClientManager.getAllRemoteServers().profiles;
+      res.json({ profiles: [...profiles, ...remoteProfiles] });
     } catch (err) {
       sendError(res, err);
     }
   });
 
-  app.get('/api/servers/:id', can('server.view'), async (req, res) => {
+  app.get('/api/servers/:id', can('server.view'), async (req: AuthedRequest, res) => {
     try {
       const id = getParam(req, 'id');
       const profile = store.getServer(id);
@@ -727,7 +834,13 @@ export function createDaemonApp(services: DaemonServices): express.Express {
         return;
       }
       const state = await processManager.getRuntimeState(id);
-      res.json({ profile, state });
+      const outProfile = req.auth?.isRemote
+        ? sanitizeServerProfileForPeer(
+            profile,
+            req.auth.serverGrants?.find((g) => g.serverId === id),
+          )
+        : profile;
+      res.json({ profile: outProfile, state });
     } catch (err) {
       sendError(res, err, 500);
     }
@@ -742,10 +855,35 @@ export function createDaemonApp(services: DaemonServices): express.Express {
         return;
       }
       const patch = req.body as Partial<ServerProfile>;
-      // Never allow a remote peer to alter server filesystem path or custom local backup folder
+      if (patch.ui) {
+        patch.ui = sanitizeUiAssetNames(patch.ui);
+      }
+
+      let nextLaunch = patch.launch ? { ...existing.launch, ...patch.launch } : existing.launch;
+      let nextAutoStart = patch.autoStartOnBoot ?? existing.autoStartOnBoot;
+
+      // CRITICAL SECURITY: Never allow a remote peer to alter server filesystem path, custom local backup
+      // destination, host boot service auto-start, or any host binary/script/JVM execution target!
       if (req.auth?.isRemote) {
         delete patch.path;
         if (patch.backupSettings) delete patch.backupSettings.customDir;
+        nextAutoStart = existing.autoStartOnBoot;
+        nextLaunch = {
+          ...existing.launch,
+          minRamMb:
+            typeof patch.launch?.minRamMb === 'number' && patch.launch.minRamMb > 0
+              ? patch.launch.minRamMb
+              : existing.launch.minRamMb,
+          maxRamMb:
+            typeof patch.launch?.maxRamMb === 'number' && patch.launch.maxRamMb > 0
+              ? patch.launch.maxRamMb
+              : existing.launch.maxRamMb,
+          gracefulStopTimeoutSec:
+            typeof patch.launch?.gracefulStopTimeoutSec === 'number' &&
+            patch.launch.gracefulStopTimeoutSec >= 5
+              ? patch.launch.gracefulStopTimeoutSec
+              : existing.launch.gracefulStopTimeoutSec,
+        };
       }
 
       const updated: ServerProfile = {
@@ -753,7 +891,8 @@ export function createDaemonApp(services: DaemonServices): express.Express {
         ...patch,
         id: existing.id,
         path: existing.path,
-        launch: patch.launch ? { ...existing.launch, ...patch.launch } : existing.launch,
+        autoStartOnBoot: nextAutoStart,
+        launch: nextLaunch,
         backupSettings: patch.backupSettings
           ? { ...existing.backupSettings, ...patch.backupSettings }
           : existing.backupSettings,
@@ -763,7 +902,13 @@ export function createDaemonApp(services: DaemonServices): express.Express {
       auditPeerAction(req, 'server.update', `Updated settings for ${existing.name}`, id);
       wsHub.broadcast({ type: 'servers:changed' });
       const state = await processManager.getRuntimeState(id);
-      res.json({ profile: updated, state });
+      const outProfile = req.auth?.isRemote
+        ? sanitizeServerProfileForPeer(
+            updated,
+            req.auth.serverGrants?.find((g) => g.serverId === id),
+          )
+        : updated;
+      res.json({ profile: outProfile, state });
     } catch (err) {
       sendError(res, err);
     }
@@ -794,7 +939,7 @@ export function createDaemonApp(services: DaemonServices): express.Express {
       res.status(404).json({ error: 'Server not found' });
       return;
     }
-    const uiPatch = req.body as Partial<ServerUiConfig>;
+    const uiPatch = sanitizeUiAssetNames(req.body as Partial<ServerUiConfig>);
     existing.ui = { ...existing.ui, ...uiPatch };
     store.upsertServer(existing);
     auditPeerAction(req, 'server.ui_update', `Updated UI theme for ${existing.name}`, id);
@@ -815,11 +960,14 @@ export function createDaemonApp(services: DaemonServices): express.Express {
           return;
         }
         const file = req.file;
-        const kind = (req.body as { kind?: 'icon' | 'banner' }).kind || 'icon';
+        const kind = (req.body as { kind?: 'icon' | 'banner' }).kind === 'banner' ? 'banner' : 'icon';
         if (!file) throw new Error('Image file is required.');
         const ext = path.extname(file.originalname).toLowerCase();
         if (!['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext)) {
           throw new Error('Only PNG, JPG, WEBP, or GIF images are supported.');
+        }
+        if (!hasValidRasterImageSignature(file.buffer, ext)) {
+          throw new Error('Uploaded file does not match a valid PNG, JPG, WEBP, or GIF image signature.');
         }
 
         const assetName = `${id}-${kind}-${Date.now()}${ext}`;
@@ -892,11 +1040,15 @@ export function createDaemonApp(services: DaemonServices): express.Express {
   });
 
   // --- Configs & server.properties ---
-  app.get('/api/servers/:id/properties', can('server.config'), (req, res) => {
+  app.get('/api/servers/:id/properties', can('server.config'), (req: AuthedRequest, res) => {
     try {
       const server = store.getServer(getParam(req, 'id'));
       if (!server) return void res.status(404).json({ error: 'Server not found' });
-      res.json(getServerProperties(server.path));
+      const props = getServerProperties(server.path);
+      res.json({
+        ...props,
+        fullPath: req.auth?.isRemote ? 'server.properties' : props.fullPath,
+      });
     } catch (err) {
       sendError(res, err);
     }
@@ -925,23 +1077,31 @@ export function createDaemonApp(services: DaemonServices): express.Express {
     }
   });
 
-  app.get('/api/servers/:id/configs', can('server.config'), (req, res) => {
+  app.get('/api/servers/:id/configs', can('server.config'), (req: AuthedRequest, res) => {
     try {
       const server = store.getServer(getParam(req, 'id'));
       if (!server) return void res.status(404).json({ error: 'Server not found' });
-      res.json({ files: listServerConfigFiles(server.path) });
+      const files = listServerConfigFiles(server.path).map((f) => ({
+        ...f,
+        fullPath: req.auth?.isRemote ? f.relativePath : f.fullPath,
+      }));
+      res.json({ files });
     } catch (err) {
       sendError(res, err);
     }
   });
 
-  app.get('/api/servers/:id/config-file', can('server.config'), (req, res) => {
+  app.get('/api/servers/:id/config-file', can('server.config'), (req: AuthedRequest, res) => {
     try {
       const server = store.getServer(getParam(req, 'id'));
       if (!server) return void res.status(404).json({ error: 'Server not found' });
       const rel = getQueryString(req, 'path');
       if (!rel) throw new Error('Query parameter "path" is required.');
-      res.json(readStructuredConfigFile(server.path, rel));
+      const data = readStructuredConfigFile(server.path, rel);
+      res.json({
+        ...data,
+        fullPath: req.auth?.isRemote ? data.relativePath : data.fullPath,
+      });
     } catch (err) {
       sendError(res, err);
     }
@@ -989,6 +1149,17 @@ export function createDaemonApp(services: DaemonServices): express.Express {
       };
       if (!target?.trim()) throw new Error('Player name or IP is required.');
       const cleanTarget = target.trim();
+      const cleanReason = reason?.replace(/[\r\n]+/g, ' ').trim();
+      const cleanValue = value?.replace(/[\r\n]+/g, ' ').trim();
+
+      if (action === 'pardon-ip') {
+        if (!/^[0-9a-fA-F:.]{3,45}$/.test(cleanTarget)) {
+          throw new Error('Invalid IP address format.');
+        }
+      } else if (!/^[A-Za-z0-9_]{1,16}$/.test(cleanTarget)) {
+        throw new Error('Invalid Minecraft username (expected 1–16 letters, numbers, or underscores).');
+      }
+
       const isRunning = processManager.getStatus(id) === 'running';
 
       switch (action) {
@@ -1010,9 +1181,12 @@ export function createDaemonApp(services: DaemonServices): express.Express {
           break;
         case 'ban':
           if (isRunning) {
-            processManager.sendCommand(id, reason ? `ban ${cleanTarget} ${reason}` : `ban ${cleanTarget}`);
+            processManager.sendCommand(
+              id,
+              cleanReason ? `ban ${cleanTarget} ${cleanReason}` : `ban ${cleanTarget}`,
+            );
           } else {
-            await banPlayerOffline(server.path, cleanTarget, reason);
+            await banPlayerOffline(server.path, cleanTarget, cleanReason);
           }
           break;
         case 'pardon':
@@ -1025,15 +1199,24 @@ export function createDaemonApp(services: DaemonServices): express.Express {
           break;
         case 'kick':
           if (!isRunning) throw new Error('Server must be running to kick a player.');
-          processManager.sendCommand(id, reason ? `kick ${cleanTarget} ${reason}` : `kick ${cleanTarget}`);
+          processManager.sendCommand(
+            id,
+            cleanReason ? `kick ${cleanTarget} ${cleanReason}` : `kick ${cleanTarget}`,
+          );
           break;
-        case 'gamemode':
+        case 'gamemode': {
           if (!isRunning) throw new Error('Server must be running to change player gamemode.');
-          processManager.sendCommand(id, `gamemode ${value || 'survival'} ${cleanTarget}`);
+          const allowedModes = new Set(['survival', 'creative', 'adventure', 'spectator']);
+          const mode = (cleanValue || 'survival').toLowerCase();
+          if (!allowedModes.has(mode)) {
+            throw new Error('Invalid gamemode.');
+          }
+          processManager.sendCommand(id, `gamemode ${mode} ${cleanTarget}`);
           break;
+        }
         case 'whisper':
           if (!isRunning) throw new Error('Server must be running to message a player.');
-          processManager.sendCommand(id, `tell ${cleanTarget} ${value || ''}`);
+          processManager.sendCommand(id, `tell ${cleanTarget} ${cleanValue || ''}`);
           break;
         default:
           throw new Error(`Unsupported player action: ${action}`);
@@ -1050,13 +1233,24 @@ export function createDaemonApp(services: DaemonServices): express.Express {
   });
 
   // --- Mods & Plugins ---
-  app.get('/api/servers/:id/mods', can('server.mods'), async (req, res) => {
+  app.get('/api/servers/:id/mods', can('server.mods'), async (req: AuthedRequest, res) => {
     try {
       const server = store.getServer(getParam(req, 'id'));
       if (!server) return void res.status(404).json({ error: 'Server not found' });
       const kindParam = getQueryString(req, 'kind');
       const override = kindParam === 'mods' || kindParam === 'plugins' ? kindParam : undefined;
       const data = await listModsOrPlugins(server.path, server.loader, override);
+      if (req.auth?.isRemote) {
+        res.json({
+          folder: data.folder,
+          fullFolderPath: data.folder,
+          items: data.items.map((item) => ({
+            ...item,
+            filePath: `${data.folder}/${item.fileName}`,
+          })),
+        });
+        return;
+      }
       res.json(data);
     } catch (err) {
       sendError(res, err);
@@ -1114,25 +1308,36 @@ export function createDaemonApp(services: DaemonServices): express.Express {
   });
 
   // --- File Browser ---
-  app.get('/api/servers/:id/files', can('server.files'), (req, res) => {
+  app.get('/api/servers/:id/files', can('server.files'), (req: AuthedRequest, res) => {
     try {
       const server = store.getServer(getParam(req, 'id'));
       if (!server) return void res.status(404).json({ error: 'Server not found' });
       const rel = getQueryString(req, 'path') || '';
-      const entries = listServerDirectory(server.path, rel);
-      res.json({ currentPath: rel, rootPath: server.path, entries });
+      const rawEntries = listServerDirectory(server.path, rel);
+      const entries = req.auth?.isRemote
+        ? rawEntries.map((e) => ({ ...e, fullPath: e.relativePath }))
+        : rawEntries;
+      res.json({
+        currentPath: rel,
+        rootPath: req.auth?.isRemote ? '[Shared Remote Server]' : server.path,
+        entries,
+      });
     } catch (err) {
       sendError(res, err);
     }
   });
 
-  app.get('/api/servers/:id/files/content', can('server.files'), (req, res) => {
+  app.get('/api/servers/:id/files/content', can('server.files'), (req: AuthedRequest, res) => {
     try {
       const server = store.getServer(getParam(req, 'id'));
       if (!server) return void res.status(404).json({ error: 'Server not found' });
       const rel = getQueryString(req, 'path');
       if (!rel) throw new Error('File path is required.');
-      res.json(readServerTextFile(server.path, rel));
+      const data = readServerTextFile(server.path, rel);
+      res.json({
+        ...data,
+        fullPath: req.auth?.isRemote ? rel : data.fullPath,
+      });
     } catch (err) {
       sendError(res, err);
     }
@@ -1147,7 +1352,10 @@ export function createDaemonApp(services: DaemonServices): express.Express {
       if (!rel || typeof content !== 'string') throw new Error('path and content are required.');
       const saved = writeServerTextFile(server.path, rel, content);
       auditPeerAction(req, 'server.file_write', `Edited ${rel}`, id);
-      res.json(saved);
+      res.json({
+        ...saved,
+        fullPath: req.auth?.isRemote ? rel : saved.fullPath,
+      });
     } catch (err) {
       sendError(res, err);
     }
@@ -1234,7 +1442,9 @@ export function createDaemonApp(services: DaemonServices): express.Express {
         uploadToCloud,
       });
       auditPeerAction(req, 'server.backup_create', `Created ${record.profile} backup`, id);
-      res.status(201).json(record);
+      res.status(201).json(
+        req.auth?.isRemote ? { ...record, localPath: '[Host Backup Storage]' } : record,
+      );
     } catch (err) {
       sendError(res, err);
     }
@@ -1242,7 +1452,14 @@ export function createDaemonApp(services: DaemonServices): express.Express {
 
   app.post('/api/servers/:id/backups/:backupId/verify', can('server.backups'), async (req, res) => {
     try {
-      const result = await backupManager.verifyExistingBackup(getParam(req, 'backupId'));
+      const id = getParam(req, 'id');
+      const backupId = getParam(req, 'backupId');
+      const existing = store.getBackup(backupId);
+      if (!existing || existing.serverId !== id) {
+        res.status(404).json({ error: 'Backup not found for this server.' });
+        return;
+      }
+      const result = await backupManager.verifyExistingBackup(backupId);
       res.json(result);
     } catch (err) {
       sendError(res, err);
@@ -1251,9 +1468,16 @@ export function createDaemonApp(services: DaemonServices): express.Express {
 
   app.post('/api/servers/:id/backups/:backupId/upload', can('server.backups'), async (req: AuthedRequest, res) => {
     try {
-      const updated = await backupManager.uploadBackupToCloud(getParam(req, 'backupId'));
-      auditPeerAction(req, 'server.backup_upload', `Uploaded backup to cloud`, getParam(req, 'id'));
-      res.json(updated);
+      const id = getParam(req, 'id');
+      const backupId = getParam(req, 'backupId');
+      const existing = store.getBackup(backupId);
+      if (!existing || existing.serverId !== id) {
+        res.status(404).json({ error: 'Backup not found for this server.' });
+        return;
+      }
+      const updated = await backupManager.uploadBackupToCloud(backupId);
+      auditPeerAction(req, 'server.backup_upload', `Uploaded backup to cloud`, id);
+      res.json(req.auth?.isRemote ? { ...updated, localPath: '[Host Backup Storage]' } : updated);
     } catch (err) {
       sendError(res, err);
     }
@@ -1276,6 +1500,11 @@ export function createDaemonApp(services: DaemonServices): express.Express {
     try {
       const id = getParam(req, 'id');
       const backupId = getParam(req, 'backupId');
+      const existing = store.getBackup(backupId);
+      if (!existing || existing.serverId !== id) {
+        res.status(404).json({ error: 'Backup not found for this server.' });
+        return;
+      }
       backupManager.deleteBackup(backupId);
       auditPeerAction(req, 'server.backup_delete', `Deleted backup ${backupId}`, id);
       res.json({ ok: true });
@@ -1381,8 +1610,13 @@ export function createDaemonApp(services: DaemonServices): express.Express {
 
   app.delete('/api/servers/:id/schedules/:taskId', can('server.schedules'), (req: AuthedRequest, res) => {
     const serverId = getParam(req, 'id');
-    const removed = store.removeSchedule(getParam(req, 'taskId'));
-    if (!removed) return void res.status(404).json({ error: 'Schedule task not found' });
+    const taskId = getParam(req, 'taskId');
+    const existing = store.getSchedule(taskId);
+    if (!existing || existing.serverId !== serverId) {
+      res.status(404).json({ error: 'Schedule task not found' });
+      return;
+    }
+    store.removeSchedule(taskId);
     schedulerManager.reloadAll();
     auditPeerAction(req, 'server.schedule_delete', `Deleted schedule`, serverId);
     wsHub.broadcast({ type: 'schedule:updated', serverId });
@@ -1391,8 +1625,14 @@ export function createDaemonApp(services: DaemonServices): express.Express {
 
   app.post('/api/servers/:id/schedules/:taskId/run', can('server.schedules'), async (req: AuthedRequest, res) => {
     try {
+      const serverId = getParam(req, 'id');
       const taskId = getParam(req, 'taskId');
-      auditPeerAction(req, 'server.schedule_run', `Triggered schedule ${taskId}`, getParam(req, 'id'));
+      const existing = store.getSchedule(taskId);
+      if (!existing || existing.serverId !== serverId) {
+        res.status(404).json({ error: 'Schedule task not found' });
+        return;
+      }
+      auditPeerAction(req, 'server.schedule_run', `Triggered schedule ${taskId}`, serverId);
       void schedulerManager.executeTask(taskId);
       res.json({ ok: true });
     } catch (err) {

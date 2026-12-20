@@ -165,7 +165,7 @@ export function ModsTab({ server, state }: ModsTabProps) {
             <Upload className="w-3.5 h-3.5" />
             Add .jar
           </button>
-          {fullFolderPath && (
+          {fullFolderPath && !server.remote && (
             <button
               onClick={() =>
                 void openPathInExplorer(fullFolderPath).then((err) => {
