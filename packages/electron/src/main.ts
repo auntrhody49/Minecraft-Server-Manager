@@ -27,6 +27,7 @@ let updater: AppUpdater | null = null;
 let isQuitting = false;
 let daemonShutdownDone = false;
 let minimizeToTray = true;
+let configuredIncludePrereleases: boolean | undefined;
 let notifiedTrayOnce = false;
 
 function findDataDir(): string {
@@ -61,9 +62,13 @@ function readConfiguredPort(): number {
       const parsed = JSON.parse(fs.readFileSync(settingsFile, 'utf8')) as {
         daemonPort?: number;
         minimizeToTray?: boolean;
+        includePrereleases?: boolean;
       };
       if (typeof parsed.minimizeToTray === 'boolean') {
         minimizeToTray = parsed.minimizeToTray;
+      }
+      if (typeof parsed.includePrereleases === 'boolean') {
+        configuredIncludePrereleases = parsed.includePrereleases;
       }
       if (typeof parsed.daemonPort === 'number' && parsed.daemonPort > 0) {
         return parsed.daemonPort;
@@ -465,6 +470,9 @@ function registerIpc(port: number): void {
   ipcMain.handle('msm:update-get-status', () => updater?.getStatus());
   ipcMain.handle('msm:update-check', () => updater?.checkForUpdates(false));
   ipcMain.handle('msm:update-install', () => updater?.downloadAndInstall());
+  ipcMain.handle('msm:update-set-prereleases', (_e, enabled: boolean) =>
+    updater?.setIncludePrereleases(Boolean(enabled)),
+  );
 }
 
 // Set Windows AppUserModelId for proper Taskbar icon & notification grouping
@@ -498,6 +506,7 @@ if (!gotLock) {
         void requestGracefulDaemonShutdown(activeDaemonPort);
         return { daemonPid };
       },
+      configuredIncludePrereleases,
     );
     registerIpc(port);
     setupTray();

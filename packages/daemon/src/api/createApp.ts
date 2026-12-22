@@ -20,7 +20,7 @@ import {
   requirePermission,
   type AuthedRequest,
 } from '../auth/middleware.js';
-import type { BackupManager } from '../backups/backupManager.js';
+import { sanitizeSlug, type BackupManager } from '../backups/backupManager.js';
 import type { GoogleDriveService } from '../cloud/googleDriveService.js';
 import { getAssetsDir, getDataDir } from '../config/paths.js';
 import type { DataStore } from '../config/store.js';
@@ -281,7 +281,7 @@ export function createDaemonApp(services: DaemonServices): express.Express {
     res.json({
       ok: true,
       name: req.isRemoteListener ? 'Minecraft Server Manager' : 'Minecraft Server Manager Daemon',
-      version: '1.1.0',
+      version: '0.1.0',
     });
   });
 
@@ -784,6 +784,7 @@ export function createDaemonApp(services: DaemonServices): express.Express {
             : `${settings.defaultDisplayHost}:${detected.port}`
           : undefined;
 
+      const defaultBackup = createDefaultBackupSettings();
       const profile: ServerProfile = {
         id: `srv-${crypto.randomBytes(6).toString('hex')}`,
         name,
@@ -795,7 +796,11 @@ export function createDaemonApp(services: DaemonServices): express.Express {
         autoStartOnBoot: body.autoStartOnBoot ?? false,
         autoRestartOnCrash: body.autoRestartOnCrash ?? false,
         launch: body.launch ?? detected.launch,
-        backupSettings: body.backupSettings ?? createDefaultBackupSettings(),
+        backupSettings: {
+          ...defaultBackup,
+          ...(body.backupSettings ?? {}),
+          folderSlug: body.backupSettings?.folderSlug || sanitizeSlug(name),
+        },
         ui: body.ui ?? createDefaultUiConfig(loader, name),
         createdAt: new Date().toISOString(),
       };
@@ -866,7 +871,10 @@ export function createDaemonApp(services: DaemonServices): express.Express {
       // destination, host boot service auto-start, or any host binary/script/JVM execution target!
       if (req.auth?.isRemote) {
         delete patch.path;
-        if (patch.backupSettings) delete patch.backupSettings.customDir;
+        if (patch.backupSettings) {
+          delete patch.backupSettings.customDir;
+          delete patch.backupSettings.folderSlug;
+        }
         nextAutoStart = existing.autoStartOnBoot;
         nextLaunch = {
           ...existing.launch,
@@ -894,7 +902,11 @@ export function createDaemonApp(services: DaemonServices): express.Express {
         autoStartOnBoot: nextAutoStart,
         launch: nextLaunch,
         backupSettings: patch.backupSettings
-          ? { ...existing.backupSettings, ...patch.backupSettings }
+          ? {
+              ...existing.backupSettings,
+              ...patch.backupSettings,
+              folderSlug: existing.backupSettings.folderSlug || patch.backupSettings.folderSlug,
+            }
           : existing.backupSettings,
         ui: patch.ui ? { ...existing.ui, ...patch.ui } : existing.ui,
       };
@@ -1244,6 +1256,7 @@ export function createDaemonApp(services: DaemonServices): express.Express {
         res.json({
           folder: data.folder,
           fullFolderPath: data.folder,
+          summary: data.summary,
           items: data.items.map((item) => ({
             ...item,
             filePath: `${data.folder}/${item.fileName}`,
@@ -1450,6 +1463,24 @@ export function createDaemonApp(services: DaemonServices): express.Express {
     }
   });
 
+  app.post('/api/servers/:id/backups/scan', can('server.backups'), async (req: AuthedRequest, res) => {
+    try {
+      const id = getParam(req, 'id');
+      const server = store.getServer(id);
+      if (!server) return void res.status(404).json({ error: 'Server not found' });
+      const result = await backupManager.scanAndImportBackups(id);
+      auditPeerAction(
+        req,
+        'server.backup_scan',
+        `Scanned backup folder (imported ${result.imported})`,
+        id,
+      );
+      res.json(result);
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+
   app.post('/api/servers/:id/backups/:backupId/verify', can('server.backups'), async (req, res) => {
     try {
       const id = getParam(req, 'id');
@@ -1483,6 +1514,23 @@ export function createDaemonApp(services: DaemonServices): express.Express {
     }
   });
 
+  app.post('/api/servers/:id/backups/:backupId/download', can('server.backups'), async (req: AuthedRequest, res) => {
+    try {
+      const id = getParam(req, 'id');
+      const backupId = getParam(req, 'backupId');
+      const existing = store.getBackup(backupId);
+      if (!existing || existing.serverId !== id) {
+        res.status(404).json({ error: 'Backup not found for this server.' });
+        return;
+      }
+      const updated = await backupManager.downloadBackupFromCloud(id, backupId);
+      auditPeerAction(req, 'server.backup_download', `Downloaded cloud backup ${backupId}`, id);
+      res.json(req.auth?.isRemote ? { ...updated, localPath: '[Host Backup Storage]' } : updated);
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+
   app.post('/api/servers/:id/backups/:backupId/restore', can('server.backups'), async (req: AuthedRequest, res) => {
     try {
       const id = getParam(req, 'id');
@@ -1505,9 +1553,16 @@ export function createDaemonApp(services: DaemonServices): express.Express {
         res.status(404).json({ error: 'Backup not found for this server.' });
         return;
       }
-      backupManager.deleteBackup(backupId);
-      auditPeerAction(req, 'server.backup_delete', `Deleted backup ${backupId}`, id);
-      res.json({ ok: true });
+      const result = backupManager.deleteBackup(backupId);
+      auditPeerAction(
+        req,
+        'server.backup_delete',
+        result.keptCloudRecord
+          ? `Deleted local copy of backup ${backupId} (kept cloud record)`
+          : `Deleted backup ${backupId}`,
+        id,
+      );
+      res.json({ ok: true, keptCloudRecord: result.keptCloudRecord });
     } catch (err) {
       sendError(res, err);
     }
@@ -1551,21 +1606,35 @@ export function createDaemonApp(services: DaemonServices): express.Express {
       const serverId = getParam(req, 'id');
       if (!store.getServer(serverId)) return void res.status(404).json({ error: 'Server not found' });
       const body = req.body as Partial<ScheduleTask>;
-      if (!body.name || !body.cron || !body.action) {
-        throw new Error('name, cron, and action are required.');
+      const trigger = body.trigger === 'on-server-stop' ? 'on-server-stop' : 'cron';
+      const action = trigger === 'on-server-stop' ? 'backup' : body.action;
+
+      if (!body.name || !action) {
+        throw new Error('name and action are required.');
       }
-      const check = schedulerManager.validateCron(body.cron);
-      if (!check.valid) throw new Error(`Invalid cron expression: ${check.error}`);
+
+      let cronExpr = '';
+      let nextRunAt: string | undefined;
+      if (trigger === 'cron') {
+        if (!body.cron?.trim()) {
+          throw new Error('cron expression is required for time-based schedules.');
+        }
+        const check = schedulerManager.validateCron(body.cron);
+        if (!check.valid) throw new Error(`Invalid cron expression: ${check.error}`);
+        cronExpr = body.cron.trim();
+        nextRunAt = check.nextRunAt;
+      }
 
       const task: ScheduleTask = {
         id: `sch-${crypto.randomBytes(5).toString('hex')}`,
         serverId,
         name: body.name.trim(),
         enabled: body.enabled ?? true,
-        cron: body.cron.trim(),
-        action: body.action,
+        trigger,
+        cron: cronExpr,
+        action,
         payload: body.payload ?? {},
-        nextRunAt: check.nextRunAt,
+        nextRunAt,
       };
       store.upsertSchedule(task);
       schedulerManager.reloadAll();
@@ -1587,15 +1656,32 @@ export function createDaemonApp(services: DaemonServices): express.Express {
         return;
       }
       const patch = req.body as Partial<ScheduleTask>;
-      if (patch.cron) {
-        const check = schedulerManager.validateCron(patch.cron);
+      const nextTrigger = patch.trigger ?? existing.trigger ?? 'cron';
+      const nextAction = nextTrigger === 'on-server-stop' ? 'backup' : (patch.action ?? existing.action);
+      let nextCron = patch.cron !== undefined ? patch.cron.trim() : existing.cron;
+      let nextRunAt = existing.nextRunAt;
+
+      if (nextTrigger === 'cron') {
+        if (!nextCron) {
+          throw new Error('cron expression is required for time-based schedules.');
+        }
+        const check = schedulerManager.validateCron(nextCron);
         if (!check.valid) throw new Error(`Invalid cron expression: ${check.error}`);
+        nextRunAt = check.nextRunAt;
+      } else {
+        nextCron = '';
+        nextRunAt = undefined;
       }
+
       const updated: ScheduleTask = {
         ...existing,
         ...patch,
         id: existing.id,
         serverId: existing.serverId,
+        trigger: nextTrigger,
+        action: nextAction,
+        cron: nextCron,
+        nextRunAt,
         payload: patch.payload ? { ...existing.payload, ...patch.payload } : existing.payload,
       };
       store.upsertSchedule(updated);

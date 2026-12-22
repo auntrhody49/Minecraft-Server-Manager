@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type {
   BackupProfile,
   BackupRecord,
@@ -12,9 +12,11 @@ import {
   CheckCircle2,
   Cloud,
   CloudUpload,
+  Download,
   FolderOpen,
   HardDrive,
   Loader2,
+  RefreshCw,
   RotateCcw,
   Settings2,
   ShieldCheck,
@@ -24,6 +26,8 @@ import {
 import { api } from '../../api/client';
 import { formatBytes, openPathInExplorer } from '../../lib/format';
 import { useAppStore } from '../../stores/useAppStore';
+import { useCompletedPulse } from '../ui/AnimatedCheckmark';
+import { UnsavedChangesBar } from '../ui/UnsavedChangesBar';
 
 interface BackupsTabProps {
   server: ServerProfile;
@@ -36,6 +40,7 @@ export function BackupsTab({ server, state }: BackupsTabProps) {
   const refreshServers = useAppStore((s) => s.refreshServers);
   const setActiveView = useAppStore((s) => s.setActiveView);
   const pushToast = useAppStore((s) => s.pushToast);
+  const guardNavigation = useAppStore((s) => s.guardNavigation);
 
   const [backupDir, setBackupDir] = useState('');
   const [backups, setBackups] = useState<Array<BackupRecord & { existsOnDisk?: boolean }>>([]);
@@ -43,6 +48,8 @@ export function BackupsTab({ server, state }: BackupsTabProps) {
   const [note, setNote] = useState('');
   const [uploadToCloud, setUploadToCloud] = useState(server.backupSettings.autoUploadToCloud);
   const [creating, setCreating] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [quota, setQuota] = useState<GoogleDriveQuota | null>(null);
 
   // Per-server backup settings panel
@@ -51,9 +58,11 @@ export function BackupsTab({ server, state }: BackupsTabProps) {
   const [retentionCount, setRetentionCount] = useState(server.backupSettings.retentionCount);
   const [autoCloud, setAutoCloud] = useState(server.backupSettings.autoUploadToCloud);
   const [excludesText, setExcludesText] = useState(server.backupSettings.excludePatterns.join('\n'));
+  const [savingSettings, setSavingSettings] = useState(false);
+  const backupSettingsPulse = useCompletedPulse(1600);
 
   // Safe Restore Modal
-  const [restoreTarget, setRestoreTarget] = useState<BackupRecord | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState<(BackupRecord & { existsOnDisk?: boolean }) | null>(null);
   const [restoreConfirm, setRestoreConfirm] = useState('');
   const [restoring, setRestoring] = useState(false);
 
@@ -117,9 +126,40 @@ export function BackupsTab({ server, state }: BackupsTabProps) {
     try {
       await api.uploadBackupToCloud(server.id, b.id);
       await load();
-      pushToast({ level: 'success', title: 'Uploaded to Google Drive', message: b.fileName });
     } catch (err) {
       pushToast({ level: 'error', title: 'Cloud Upload Failed', message: (err as Error).message });
+    }
+  };
+
+  const handleDownloadCloud = async (b: BackupRecord) => {
+    setDownloadingId(b.id);
+    try {
+      await api.downloadBackupFromCloud(server.id, b.id);
+      await load();
+    } catch (err) {
+      pushToast({ level: 'error', title: 'Cloud Download Failed', message: (err as Error).message });
+    } finally {
+      setDownloadingId(null);
+    }
+  };
+
+  const handleScanFolder = async () => {
+    setScanning(true);
+    try {
+      const res = await api.scanBackups(server.id);
+      await load();
+      pushToast({
+        level: res.imported > 0 ? 'success' : 'info',
+        title: res.imported > 0 ? `Imported ${res.imported} Backup${res.imported === 1 ? '' : 's'}` : 'Backup Folder Up to Date',
+        message:
+          res.imported > 0
+            ? `Verified and indexed ${res.imported} archive(s) found in your backup folder.`
+            : 'All .zip archives in this server backup folder are already listed.',
+      });
+    } catch (err) {
+      pushToast({ level: 'error', title: 'Folder Scan Failed', message: (err as Error).message });
+    } finally {
+      setScanning(false);
     }
   };
 
@@ -127,15 +167,10 @@ export function BackupsTab({ server, state }: BackupsTabProps) {
     if (!restoreTarget) return;
     setRestoring(true);
     try {
-      const res = await api.restoreBackup(server.id, restoreTarget.id, restoreConfirm);
+      await api.restoreBackup(server.id, restoreTarget.id, restoreConfirm);
       setRestoreTarget(null);
       setRestoreConfirm('');
       await load();
-      pushToast({
-        level: 'success',
-        title: 'Restore Complete',
-        message: `Restored ${res.restoredFiles} files. Automatic pre-restore safety snapshot preserved.`,
-      });
     } catch (err) {
       pushToast({ level: 'error', title: 'Restore Failed', message: (err as Error).message });
     } finally {
@@ -143,18 +178,58 @@ export function BackupsTab({ server, state }: BackupsTabProps) {
     }
   };
 
-  const handleDelete = async (b: BackupRecord) => {
-    if (!window.confirm(`Delete local backup "${b.fileName}"?`)) return;
+  const handleDelete = async (b: BackupRecord & { existsOnDisk?: boolean }) => {
+    const existsOnDisk = b.existsOnDisk !== false;
+    const isCloudOnly = !existsOnDisk && b.cloudSync.status === 'synced';
+    const promptMsg =
+      existsOnDisk && b.cloudSync.status === 'synced'
+        ? `Delete local file "${b.fileName}"?\n\nIts verified Google Drive copy will be preserved as a Cloud-Only backup so you can download or restore it later.`
+        : isCloudOnly
+          ? `Remove Cloud-Only backup "${b.fileName}" from this list?\n\n(Your file in Google Drive will not be deleted.)`
+          : `Delete local backup "${b.fileName}"?`;
+
+    if (!window.confirm(promptMsg)) return;
     try {
-      await api.deleteBackup(server.id, b.id);
+      const res = await api.deleteBackup(server.id, b.id);
       await load();
-      pushToast({ level: 'info', title: 'Backup Deleted' });
+      pushToast({
+        level: 'info',
+        title: res.keptCloudRecord ? 'Local Copy Deleted' : 'Backup Removed',
+        message: res.keptCloudRecord
+          ? 'Cloud-Only record kept so you can download or restore from Google Drive.'
+          : undefined,
+      });
     } catch (err) {
       pushToast({ level: 'error', title: 'Delete failed', message: (err as Error).message });
     }
   };
 
+  useEffect(() => {
+    setCustomDir(server.backupSettings.customDir || '');
+    setRetentionCount(server.backupSettings.retentionCount);
+    setAutoCloud(server.backupSettings.autoUploadToCloud);
+    setExcludesText(server.backupSettings.excludePatterns.join('\n'));
+  }, [server.id, server.backupSettings]);
+
+  const isBackupSettingsDirty = useMemo(() => {
+    if (!showSettings) return false;
+    return (
+      customDir.trim() !== (server.backupSettings.customDir || '').trim() ||
+      retentionCount !== server.backupSettings.retentionCount ||
+      autoCloud !== server.backupSettings.autoUploadToCloud ||
+      excludesText.trim() !== server.backupSettings.excludePatterns.join('\n').trim()
+    );
+  }, [showSettings, customDir, retentionCount, autoCloud, excludesText, server.backupSettings]);
+
+  const handleRevertBackupSettings = () => {
+    setCustomDir(server.backupSettings.customDir || '');
+    setRetentionCount(server.backupSettings.retentionCount);
+    setAutoCloud(server.backupSettings.autoUploadToCloud);
+    setExcludesText(server.backupSettings.excludePatterns.join('\n'));
+  };
+
   const handleSaveServerBackupSettings = async () => {
+    setSavingSettings(true);
     try {
       await api.updateServer(server.id, {
         backupSettings: {
@@ -170,10 +245,13 @@ export function BackupsTab({ server, state }: BackupsTabProps) {
       });
       await refreshServers();
       await load();
+      backupSettingsPulse.trigger();
       setShowSettings(false);
       pushToast({ level: 'success', title: 'Server Backup Settings Saved' });
     } catch (err) {
       pushToast({ level: 'error', title: 'Save failed', message: (err as Error).message });
+    } finally {
+      setSavingSettings(false);
     }
   };
 
@@ -199,13 +277,28 @@ export function BackupsTab({ server, state }: BackupsTabProps) {
             <div className="flex items-center gap-1.5">
               {canEditServerConfig && (
                 <button
-                  onClick={() => setShowSettings((v) => !v)}
+                  onClick={() => {
+                    if (showSettings) {
+                      guardNavigation(() => setShowSettings(false));
+                    } else {
+                      setShowSettings(true);
+                    }
+                  }}
                   className="px-2.5 py-1 rounded-lg text-xs bg-white/[0.05] hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1"
                 >
                   <Settings2 className="w-3.5 h-3.5" />
                   Backup Settings
                 </button>
               )}
+              <button
+                disabled={scanning || Boolean(activeProgress)}
+                onClick={() => void handleScanFolder()}
+                title="Scan backup folder for existing .zip archives and import them"
+                className="px-2.5 py-1 rounded-lg text-xs bg-white/[0.05] hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
+                Scan Folder
+              </button>
               {backupDir && !isRemote && (
                 <button
                   onClick={() =>
@@ -354,7 +447,7 @@ export function BackupsTab({ server, state }: BackupsTabProps) {
         <div className="bg-[#0f1623] border border-white/15 rounded-2xl p-5 space-y-4">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-bold text-white">Per-Server Backup Settings ({server.name})</h3>
-            <button onClick={() => setShowSettings(false)} className="text-slate-400 hover:text-white">
+            <button onClick={() => guardNavigation(() => setShowSettings(false))} className="text-slate-400 hover:text-white">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -456,86 +549,160 @@ export function BackupsTab({ server, state }: BackupsTabProps) {
             <p>No backups created yet for {server.name}.</p>
           </div>
         ) : (
-          backups.map((b) => (
-            <div
-              key={b.id}
-              className="p-4 flex flex-wrap items-center justify-between gap-4 hover:bg-white/[0.02]"
-            >
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-xs font-mono font-semibold text-white">{b.fileName}</span>
-                  <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded bg-white/[0.07] text-slate-300">
-                    {b.profile === 'full' ? 'Full Server' : 'Worlds + Configs'}
-                  </span>
-                  {b.trigger === 'pre-restore' && (
-                    <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                      Safety Snapshot
-                    </span>
-                  )}
-                  {b.verified && (
-                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-emerald-500/12 text-emerald-300 border border-emerald-500/25 flex items-center gap-1">
-                      <CheckCircle2 className="w-3 h-3" /> Verified
-                    </span>
-                  )}
-                  {b.cloudSync.status === 'synced' && (
-                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 flex items-center gap-1">
-                      <Cloud className="w-3 h-3" /> Drive Synced {b.cloudSync.md5Verified ? '• MD5 OK' : ''}
-                    </span>
-                  )}
-                  {b.cloudSync.status === 'failed' && (
-                    <span
-                      title={b.cloudSync.error}
-                      className="text-[10px] font-semibold px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30"
-                    >
-                      Drive Sync Failed
-                    </span>
-                  )}
-                </div>
-                <div className="text-[11px] text-slate-400">
-                  {new Date(b.createdAt).toLocaleString()} • {formatBytes(b.sizeBytes)} • {b.fileCount} files • SHA-256:{' '}
-                  <code className="text-slate-500">{b.sha256.slice(0, 12)}…</code>
-                </div>
-                {b.note && <div className="text-[11px] text-slate-300 italic">{b.note}</div>}
-              </div>
+          backups.map((b) => {
+            const existsOnDisk = b.existsOnDisk !== false;
+            const isCloudOnly = !existsOnDisk && b.cloudSync.status === 'synced';
+            const isMissingOnDisk = !existsOnDisk && b.cloudSync.status !== 'synced';
+            const warningCount = (b.warnings?.length ?? 0) + (b.skippedFiles?.length ?? 0);
+            const warningTooltip = [
+              ...(b.warnings ?? []),
+              ...(b.skippedFiles?.length
+                ? [`Skipped locked non-world files: ${b.skippedFiles.join(', ')}`]
+                : []),
+            ].join('\n');
 
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  onClick={() => void handleVerify(b)}
-                  className="px-2.5 py-1.5 rounded-lg text-xs bg-white/[0.05] hover:bg-white/10 border border-white/10 text-slate-200"
-                  title="Re-verify SHA-256 & ZIP archive integrity"
-                >
-                  Verify
-                </button>
-                {cloudProvider !== 'none' && b.cloudSync.status !== 'synced' && (
+            return (
+              <div
+                key={b.id}
+                className="p-4 flex flex-wrap items-center justify-between gap-4 hover:bg-white/[0.02]"
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-mono font-semibold text-white">{b.fileName}</span>
+                    <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded bg-white/[0.07] text-slate-300">
+                      {b.profile === 'full' ? 'Full Server' : 'Worlds + Configs'}
+                    </span>
+                    {b.trigger === 'pre-restore' && (
+                      <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                        Safety Snapshot
+                      </span>
+                    )}
+                    {b.verified && (
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-emerald-500/12 text-emerald-300 border border-emerald-500/25 flex items-center gap-1">
+                        <CheckCircle2 className="w-3 h-3" /> Verified
+                      </span>
+                    )}
+                    {isCloudOnly && (
+                      <span
+                        title="Local copy was pruned to save disk space; verified archive is stored in Google Drive."
+                        className="text-[10px] font-semibold px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 flex items-center gap-1"
+                      >
+                        <Cloud className="w-3 h-3" /> Cloud Only {b.cloudSync.md5Verified ? '• MD5 OK' : ''}
+                      </span>
+                    )}
+                    {existsOnDisk && b.cloudSync.status === 'synced' && (
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 flex items-center gap-1">
+                        <Cloud className="w-3 h-3" /> Drive Synced {b.cloudSync.md5Verified ? '• MD5 OK' : ''}
+                      </span>
+                    )}
+                    {isMissingOnDisk && (
+                      <span
+                        title="The .zip file was moved or deleted outside the app and is not synced to cloud."
+                        className="text-[10px] font-semibold px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                      >
+                        Missing on Disk
+                      </span>
+                    )}
+                    {b.cloudSync.status === 'failed' && (
+                      <span
+                        title={b.cloudSync.error}
+                        className="text-[10px] font-semibold px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                      >
+                        Drive Sync Failed
+                      </span>
+                    )}
+                    {warningCount > 0 && (
+                      <span
+                        title={warningTooltip}
+                        className="text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-500/12 text-amber-300 border border-amber-500/25 flex items-center gap-1 cursor-help"
+                      >
+                        <AlertTriangle className="w-3 h-3" />
+                        {b.skippedFiles?.length
+                          ? `${b.skippedFiles.length} non-world skipped`
+                          : `${b.warnings?.length} warning`}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    {new Date(b.createdAt).toLocaleString()} • {formatBytes(b.sizeBytes)} • {b.fileCount} files • SHA-256:{' '}
+                    <code className="text-slate-500">{b.sha256.slice(0, 12)}…</code>
+                  </div>
+                  {b.note && <div className="text-[11px] text-slate-300 italic">{b.note}</div>}
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {isCloudOnly && (
+                    <button
+                      disabled={Boolean(activeProgress) || downloadingId === b.id}
+                      onClick={() => void handleDownloadCloud(b)}
+                      className="px-2.5 py-1.5 rounded-lg text-xs bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-200 flex items-center gap-1 disabled:opacity-40"
+                      title="Download verified archive from Google Drive to local backup folder"
+                    >
+                      {downloadingId === b.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" />
+                      )}
+                      Download
+                    </button>
+                  )}
+                  {existsOnDisk && (
+                    <button
+                      disabled={Boolean(activeProgress)}
+                      onClick={() => void handleVerify(b)}
+                      className="px-2.5 py-1.5 rounded-lg text-xs bg-white/[0.05] hover:bg-white/10 border border-white/10 text-slate-200 disabled:opacity-40"
+                      title="Re-verify SHA-256 & deep ZIP CRC-32 stream integrity"
+                    >
+                      Verify
+                    </button>
+                  )}
+                  {existsOnDisk && cloudProvider !== 'none' && b.cloudSync.status !== 'synced' && (
+                    <button
+                      disabled={Boolean(activeProgress)}
+                      onClick={() => void handleUploadCloud(b)}
+                      className="px-2.5 py-1.5 rounded-lg text-xs bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-300 flex items-center gap-1 disabled:opacity-40"
+                    >
+                      <CloudUpload className="w-3.5 h-3.5" />
+                      Drive
+                    </button>
+                  )}
                   <button
-                    onClick={() => void handleUploadCloud(b)}
-                    className="px-2.5 py-1.5 rounded-lg text-xs bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-300 flex items-center gap-1"
+                    disabled={!isStopped || isMissingOnDisk || Boolean(activeProgress)}
+                    onClick={() => {
+                      setRestoreTarget(b);
+                      setRestoreConfirm('');
+                    }}
+                    title={
+                      !isStopped
+                        ? 'Stop server first to restore'
+                        : isMissingOnDisk
+                          ? 'Archive is missing on disk and not synced to cloud'
+                          : isCloudOnly
+                            ? 'Safe Restore (downloads & verifies from Google Drive first)'
+                            : 'Safe Restore (creates automatic safety backup first)'
+                    }
+                    className="px-2.5 py-1.5 rounded-lg text-xs bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 flex items-center gap-1 disabled:opacity-35"
                   >
-                    <CloudUpload className="w-3.5 h-3.5" />
-                    Drive
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Restore
                   </button>
-                )}
-                <button
-                  disabled={!isStopped}
-                  onClick={() => {
-                    setRestoreTarget(b);
-                    setRestoreConfirm('');
-                  }}
-                  title={isStopped ? 'Safe Restore (creates automatic safety backup first)' : 'Stop server first to restore'}
-                  className="px-2.5 py-1.5 rounded-lg text-xs bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 flex items-center gap-1 disabled:opacity-35"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  Restore
-                </button>
-                <button
-                  onClick={() => void handleDelete(b)}
-                  className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-500 hover:text-rose-300"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                  <button
+                    onClick={() => void handleDelete(b)}
+                    title={
+                      existsOnDisk && b.cloudSync.status === 'synced'
+                        ? 'Delete local file (keeps Cloud-Only record)'
+                        : isCloudOnly
+                          ? 'Remove Cloud-Only entry from list'
+                          : 'Delete local backup'
+                    }
+                    className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-500 hover:text-rose-300"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
-            </div>
-          ))
+            );
+          })
         )}
       </div>
 
@@ -562,9 +729,14 @@ export function BackupsTab({ server, state }: BackupsTabProps) {
                 Built-in Safeguards Active:
               </div>
               <ul className="list-disc pl-5 text-[11px] text-slate-400 space-y-0.5">
-                <li>SHA-256 checksum &amp; ZIP structure are re-verified before touching your files.</li>
+                {restoreTarget.existsOnDisk === false && restoreTarget.cloudSync.status === 'synced' && (
+                  <li className="text-indigo-300">
+                    This is a <strong>Cloud-Only backup</strong> — it will be downloaded from Google Drive and verified before restoring.
+                  </li>
+                )}
+                <li>SHA-256 checksum &amp; deep ZIP stream CRC-32 are re-verified before touching your files.</li>
                 <li>An automatic <strong>pre-restore safety snapshot</strong> of your current world/configs is taken first.</li>
-                <li>Files are staged cleanly before applying (unrelated folders like mods/ stay untouched on Worlds+Configs restores).</li>
+                <li>Existing world folders are swapped atomically with automatic rollback if any copy error occurs.</li>
               </ul>
             </div>
 
@@ -599,6 +771,16 @@ export function BackupsTab({ server, state }: BackupsTabProps) {
           </div>
         </div>
       )}
+
+      <UnsavedChangesBar
+        dirty={isBackupSettingsDirty}
+        saving={savingSettings}
+        saved={backupSettingsPulse.completed}
+        accentColor={accent}
+        saveLabel="Save Backup Settings"
+        onSave={handleSaveServerBackupSettings}
+        onRevert={handleRevertBackupSettings}
+      />
     </div>
   );
 }

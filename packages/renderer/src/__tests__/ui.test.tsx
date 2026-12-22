@@ -9,10 +9,13 @@ import {
   type ServerTabId,
 } from '@msm/shared';
 import { ServerHub } from '../components/hub/ServerHub';
+import { ServerAvatar } from '../components/layout/ServerAvatar';
 import { ToastStack } from '../components/layout/ToastStack';
 import { ServerWorkspace } from '../components/server/ServerWorkspace';
 import { AppSettingsView } from '../components/settings/AppSettingsView';
 import { AnimatedCheckmark } from '../components/ui/AnimatedCheckmark';
+import { UnsavedChangesBar } from '../components/ui/UnsavedChangesBar';
+import { useAppStore } from '../stores/useAppStore';
 
 describe('Renderer UI views smoke tests', () => {
   const sampleServer: ServerProfile = {
@@ -86,5 +89,79 @@ describe('Renderer UI views smoke tests', () => {
     expect(renderToString(React.createElement(AppSettingsView)).length).toBeGreaterThan(20);
     expect(renderToString(React.createElement(AnimatedCheckmark))).toContain('<svg');
     expect(typeof renderToString(React.createElement(ToastStack))).toBe('string');
+  });
+
+  it('renders RCON category tab without trailing comma', () => {
+    const html = renderToString(
+      React.createElement(ServerWorkspace, {
+        server: sampleServer,
+        state: sampleState,
+        activeTab: 'config',
+        onTabChange: () => {},
+      }),
+    );
+    expect(html).toContain('>RCON<');
+    expect(html).not.toContain('RCON,');
+  });
+
+  it('applies circle shape and zoom framing to custom ServerAvatar images', () => {
+    const html = renderToString(
+      React.createElement(ServerAvatar, {
+        name: 'TreeServer',
+        size: 'xl',
+        ui: {
+          ...sampleServer.ui,
+          iconType: 'image',
+          iconImage: 'tree.png',
+          iconShape: 'circle',
+          iconZoom: 1.24,
+          iconPositionX: 48,
+          iconPositionY: 52,
+        },
+      }),
+    );
+    expect(html).toContain('rounded-full');
+    expect(html).toContain('scale(1.24)');
+    expect(html).toContain('48% 52%');
+  });
+
+  it('renders floating UnsavedChangesBar with Revert and Save actions and guards navigation while dirty', () => {
+    expect(
+      renderToString(
+        React.createElement(UnsavedChangesBar, {
+          dirty: false,
+          onSave: () => {},
+          onRevert: () => {},
+          syncStoreDirty: false,
+        }),
+      ),
+    ).toBe('');
+
+    const html = renderToString(
+      React.createElement(UnsavedChangesBar, {
+        dirty: true,
+        onSave: () => {},
+        onRevert: () => {},
+        syncStoreDirty: false,
+      }),
+    );
+    expect(html).toContain('Revert');
+    expect(html).toContain('Save Changes');
+    expect(html).toContain('Ctrl+S');
+
+    // Verify store-level navigation guard blocks leaving and increments shake counter
+    const store = useAppStore.getState();
+    store.setActiveView({ kind: 'hub' }, true);
+    const seqBefore = useAppStore.getState().unsavedShakeSeq;
+    store.setHasUnsavedChanges(true);
+    store.setActiveView({ kind: 'settings' });
+    expect(useAppStore.getState().activeView.kind).toBe('hub');
+    expect(useAppStore.getState().unsavedShakeSeq).toBe(seqBefore + 1);
+
+    // Clearing dirty flag allows navigation again
+    store.setHasUnsavedChanges(false);
+    store.setActiveView({ kind: 'settings' });
+    expect(useAppStore.getState().activeView.kind).toBe('settings');
+    store.setActiveView({ kind: 'hub' }, true);
   });
 });

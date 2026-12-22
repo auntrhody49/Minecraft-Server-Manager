@@ -10,7 +10,7 @@ import {
 import { api } from '../../api/client';
 import { hexToRgba, statusColorClasses } from '../../lib/format';
 import { useAppStore } from '../../stores/useAppStore';
-import { ServerAvatar } from './ServerAvatar';
+import { getAvatarRadiusClass, ServerAvatar } from './ServerAvatar';
 
 export function Sidebar() {
   const servers = useAppStore((s) => s.servers);
@@ -196,7 +196,7 @@ export function Sidebar() {
                   <button
                     onClick={() => selectServer(server.id)}
                     title={`${server.name} (${colors.label}${st ? ` • ${st.onlinePlayers.length}/${st.maxPlayers} players` : ''})${dragEnabled ? ' — Drag to reorder' : ''}`}
-                    className={`relative rounded-xl transition-transform ${
+                    className={`relative ${getAvatarRadiusClass(server.ui.iconShape, 'md')} transition-transform ${
                       isSelected ? 'scale-105' : 'hover:scale-105 opacity-85 hover:opacity-100'
                     }`}
                     style={

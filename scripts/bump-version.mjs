@@ -63,4 +63,4 @@ for (const item of textReplacements) {
 console.log(`\nVersion bumped to v${nextVersion}. Next steps:`);
 console.log('  1. pnpm test');
 console.log('  2. pnpm dist:win');
-console.log(`  3. Publish GitHub Release v${nextVersion} with release/msm-installer.exe and release/SHA256SUMS.txt`);
+console.log(`  3. Publish GitHub Release v${nextVersion} with release/v${nextVersion}/msm-installer.exe and release/v${nextVersion}/SHA256SUMS.txt`);

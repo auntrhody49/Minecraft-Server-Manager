@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ModOrPluginItem, ServerProfile, ServerRuntimeState } from '@msm/shared';
+import type {
+  ModOrPluginItem,
+  ModsPluginsSummary,
+  ServerProfile,
+  ServerRuntimeState,
+} from '@msm/shared';
 import {
   AlertTriangle,
   FolderOpen,
@@ -10,7 +15,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { api } from '../../api/client';
-import { formatBytes, openPathInExplorer } from '../../lib/format';
+import { formatBytes, loaderLabel, openPathInExplorer } from '../../lib/format';
 import { useAppStore } from '../../stores/useAppStore';
 
 interface ModsTabProps {
@@ -20,13 +25,20 @@ interface ModsTabProps {
 
 export function ModsTab({ server, state }: ModsTabProps) {
   const pushToast = useAppStore((s) => s.pushToast);
-  const defaultKind: 'mods' | 'plugins' =
+
+  const primaryEcosystem: 'mods' | 'plugins' | 'none' =
     server.loader === 'paper' || server.loader === 'purpur' || server.loader === 'spigot'
       ? 'plugins'
-      : 'mods';
+      : server.loader === 'fabric' || server.loader === 'forge' || server.loader === 'neoforge'
+        ? 'mods'
+        : 'none';
+
+  const defaultKind: 'mods' | 'plugins' =
+    primaryEcosystem === 'plugins' ? 'plugins' : 'mods';
 
   const [kind, setKind] = useState<'mods' | 'plugins'>(defaultKind);
   const [items, setItems] = useState<ModOrPluginItem[]>([]);
+  const [summary, setSummary] = useState<ModsPluginsSummary | null>(null);
   const [fullFolderPath, setFullFolderPath] = useState('');
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState('');
@@ -38,6 +50,7 @@ export function ModsTab({ server, state }: ModsTabProps) {
 
   useEffect(() => {
     setKind(defaultKind);
+    setSummary(null);
   }, [server.id, defaultKind]);
 
   const load = async (targetKind = kind) => {
@@ -46,6 +59,17 @@ export function ModsTab({ server, state }: ModsTabProps) {
       const res = await api.listMods(server.id, targetKind);
       setItems(res.items);
       setFullFolderPath(res.fullFolderPath);
+      if (res.summary) {
+        setSummary(res.summary);
+        // If user was viewing an inactive secondary folder that no longer exists, snap back to primary
+        if (
+          res.summary.primaryKind !== 'none' &&
+          targetKind !== res.summary.primaryKind &&
+          !res.summary.hasInactiveOppositeFolder
+        ) {
+          setKind(res.summary.primaryKind);
+        }
+      }
     } catch (err) {
       pushToast({ level: 'error', title: 'Failed to inspect JARs', message: (err as Error).message });
     } finally {
@@ -56,6 +80,27 @@ export function ModsTab({ server, state }: ModsTabProps) {
   useEffect(() => {
     void load(kind);
   }, [server.id, kind]);
+
+  const effectivePrimary = summary?.primaryKind ?? primaryEcosystem;
+  const hasSecondaryFolder =
+    effectivePrimary !== 'none' && Boolean(summary?.hasInactiveOppositeFolder);
+  const secondaryKind: 'mods' | 'plugins' | null =
+    effectivePrimary === 'mods' ? 'plugins' : effectivePrimary === 'plugins' ? 'mods' : null;
+  const isInactiveTab =
+    effectivePrimary === 'none' || (effectivePrimary !== kind);
+
+  const primaryLabel = effectivePrimary === 'plugins' ? 'Plugins' : 'Mods';
+  const secondaryLabel = secondaryKind === 'plugins' ? 'Plugins' : 'Mods';
+  const primaryCount =
+    effectivePrimary === 'plugins'
+      ? (summary?.pluginsCount ?? (kind === 'plugins' ? items.length : 0))
+      : (summary?.modsCount ?? (kind === 'mods' ? items.length : 0));
+  const secondaryCount =
+    secondaryKind === 'plugins'
+      ? (summary?.pluginsCount ?? 0)
+      : secondaryKind === 'mods'
+        ? (summary?.modsCount ?? 0)
+        : 0;
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -79,7 +124,7 @@ export function ModsTab({ server, state }: ModsTabProps) {
       pushToast({
         level: 'success',
         title: `${item.enabled ? 'Disabled' : 'Enabled'} ${item.name}`,
-        message: isRunning ? 'Restart server for changes to take effect.' : undefined,
+        message: isRunning && !isInactiveTab ? 'Restart server for changes to take effect.' : undefined,
       });
     } catch (err) {
       pushToast({ level: 'error', title: 'Toggle failed', message: (err as Error).message });
@@ -98,7 +143,7 @@ export function ModsTab({ server, state }: ModsTabProps) {
   };
 
   const handleUploadFiles = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
+    if (!fileList || fileList.length === 0 || isInactiveTab) return;
     for (const file of Array.from(fileList)) {
       try {
         await api.uploadMod(server.id, file, kind);
@@ -110,9 +155,42 @@ export function ModsTab({ server, state }: ModsTabProps) {
     await load(kind);
   };
 
+  const showVanillaTabs =
+    effectivePrimary === 'none' &&
+    Boolean(summary && (summary.modsDirExists || summary.pluginsDirExists));
+
   return (
     <div className="space-y-4">
-      {isRunning && (
+      {/* Inactive / incompatible folder warning banner */}
+      {isInactiveTab && (
+        <div className="flex items-start gap-3 px-4 py-3 rounded-2xl bg-amber-500/12 border border-amber-500/35 text-xs text-amber-100">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <div className="space-y-0.5">
+            {effectivePrimary === 'none' ? (
+              <>
+                <div className="font-semibold text-amber-200">
+                  {loaderLabel(server.loader)} servers do not load mods or plugins
+                </div>
+                <p className="text-amber-200/80 leading-relaxed">
+                  Files inside <code>{kind}/</code> are not currently usable on this server software and will be ignored on startup.
+                </p>
+              </>
+            ) : (
+              <>
+                <div className="font-semibold text-amber-200">
+                  {kind === 'plugins' ? 'Plugins' : 'Mods'} in <code>{kind}/</code> are not usable on this {loaderLabel(server.loader)} server
+                </div>
+                <p className="text-amber-200/80 leading-relaxed">
+                  This server is configured for <strong>{loaderLabel(server.loader)}</strong> ({effectivePrimary === 'mods' ? 'mod-based' : 'plugin-based'}) and only loads JARs from{' '}
+                  <code>{effectivePrimary}/</code>. This <code>{kind}/</code> folder appears to be leftover from previous server software — its files are ignored and will not load. You can still inspect, disable, or clean them up safely here.
+                </p>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {isRunning && !isInactiveTab && (
         <div className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-200">
           <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
           Server is currently running. Windows may lock active JAR files until the server is stopped, and changes apply after restart.
@@ -121,50 +199,102 @@ export function ModsTab({ server, state }: ModsTabProps) {
 
       {/* Top Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <div className="flex items-center bg-[#0f1623] border border-white/[0.07] rounded-xl p-1">
-            <button
-              onClick={() => setKind('mods')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${
-                kind === 'mods' ? 'bg-white/10 text-white' : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              mods/
-            </button>
-            <button
-              onClick={() => setKind('plugins')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${
-                kind === 'plugins' ? 'bg-white/10 text-white' : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              plugins/
-            </button>
-          </div>
+        <div className="flex items-center gap-2.5 flex-wrap">
+          {effectivePrimary !== 'none' ? (
+            hasSecondaryFolder && secondaryKind ? (
+              <div className="flex items-center gap-1 bg-[#0f1623] border border-white/[0.07] rounded-xl p-1">
+                <button
+                  onClick={() => setKind(effectivePrimary)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                    kind === effectivePrimary
+                      ? 'bg-white/10 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <span>{primaryLabel}</span>
+                  <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-white/[0.08] text-slate-300">
+                    {primaryCount}
+                  </span>
+                </button>
+                <button
+                  onClick={() => setKind(secondaryKind)}
+                  title={`${secondaryLabel} in ${secondaryKind}/ are not loaded by ${loaderLabel(server.loader)}`}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                    kind === secondaryKind
+                      ? 'bg-amber-500/20 text-amber-200 border border-amber-500/35'
+                      : 'text-amber-300/75 hover:text-amber-200 hover:bg-amber-500/10'
+                  }`}
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Unused {secondaryLabel}</span>
+                  <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-200">
+                    {secondaryCount}
+                  </span>
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#0f1623] border border-white/[0.07]">
+                <Package className="w-3.5 h-3.5" style={{ color: accent }} />
+                <span className="text-xs font-semibold text-white">{primaryLabel}</span>
+                <span className="text-[11px] font-mono text-slate-500">{effectivePrimary}/</span>
+              </div>
+            )
+          ) : showVanillaTabs ? (
+            <div className="flex items-center gap-1 bg-[#0f1623] border border-white/[0.07] rounded-xl p-1">
+              {summary?.modsDirExists && (
+                <button
+                  onClick={() => setKind('mods')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 ${
+                    kind === 'mods' ? 'bg-amber-500/20 text-amber-200' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <AlertTriangle className="w-3 h-3 text-amber-400" />
+                  mods/ ({summary.modsCount})
+                </button>
+              )}
+              {summary?.pluginsDirExists && (
+                <button
+                  onClick={() => setKind('plugins')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 ${
+                    kind === 'plugins' ? 'bg-amber-500/20 text-amber-200' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <AlertTriangle className="w-3 h-3 text-amber-400" />
+                  plugins/ ({summary.pluginsCount})
+                </button>
+              )}
+            </div>
+          ) : null}
+
           <span className="text-xs text-slate-400">
             {items.filter((i) => i.enabled).length} enabled / {items.length} total
           </span>
         </div>
 
         <div className="flex items-center gap-2">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".jar"
-            multiple
-            className="hidden"
-            onChange={(e) => {
-              void handleUploadFiles(e.target.files);
-              e.target.value = '';
-            }}
-          />
-          <button
-            onClick={() => fileInputRef.current?.click()}
-            className="px-3.5 py-1.5 rounded-lg text-xs font-semibold text-slate-950 flex items-center gap-1.5"
-            style={{ backgroundColor: accent }}
-          >
-            <Upload className="w-3.5 h-3.5" />
-            Add .jar
-          </button>
+          {!isInactiveTab && (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".jar"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  void handleUploadFiles(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                onClick={() => fileInputRef.current?.click()}
+                className="px-3.5 py-1.5 rounded-lg text-xs font-semibold text-slate-950 flex items-center gap-1.5"
+                style={{ backgroundColor: accent }}
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Add {kind === 'plugins' ? 'Plugin' : 'Mod'} .jar
+              </button>
+            </>
+          )}
           {fullFolderPath && !server.remote && (
             <button
               onClick={() =>
@@ -195,7 +325,7 @@ export function ModsTab({ server, state }: ModsTabProps) {
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder={`Search ${kind} by name, mod ID, filename, or description...`}
+            placeholder={`Search ${kind} by name, ID, filename, or description...`}
             className="w-full bg-[#0f1623] border border-white/10 rounded-xl pl-9 pr-3 py-2 text-xs text-slate-100 focus:outline-none"
           />
         </div>
@@ -223,7 +353,13 @@ export function ModsTab({ server, state }: ModsTabProps) {
         ) : filtered.length === 0 ? (
           <div className="p-10 text-center text-xs text-slate-500 flex flex-col items-center gap-2">
             <Package className="w-7 h-7 text-slate-600" />
-            <span>No {kind} found matching your filter.</span>
+            <span>
+              {items.length === 0
+                ? isInactiveTab
+                  ? `No JAR files inside leftover ${kind}/ folder.`
+                  : `No ${kind} installed in ${kind}/ yet.`
+                : `No ${kind} found matching your filter.`}
+            </span>
           </div>
         ) : (
           filtered.map((item) => (
@@ -244,6 +380,11 @@ export function ModsTab({ server, state }: ModsTabProps) {
                   {item.loaderDetected && (
                     <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-sky-500/12 text-sky-300">
                       {item.loaderDetected}
+                    </span>
+                  )}
+                  {isInactiveTab && (
+                    <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300">
+                      Not Loaded
                     </span>
                   )}
                   {!item.enabled && (
@@ -267,7 +408,7 @@ export function ModsTab({ server, state }: ModsTabProps) {
                 <button
                   onClick={() => void handleToggle(item)}
                   className={`w-10 h-5 rounded-full p-0.5 transition-colors ${
-                    item.enabled ? 'bg-emerald-500' : 'bg-slate-700'
+                    item.enabled ? (isInactiveTab ? 'bg-amber-500/70' : 'bg-emerald-500') : 'bg-slate-700'
                   }`}
                   title={item.enabled ? 'Disable (.jar.disabled)' : 'Enable (.jar)'}
                 >

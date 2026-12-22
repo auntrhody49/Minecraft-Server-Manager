@@ -214,6 +214,80 @@ body {
   transform: scale(1.01);
 }
 
+/* --- Floating Unsaved Changes Bar & Smooth Damped Shake --- */
+@keyframes msm-unsaved-bar-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes msm-unsaved-shake-a {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  14% {
+    transform: translate3d(-7px, 0, 0);
+  }
+  28% {
+    transform: translate3d(6px, 0, 0);
+  }
+  44% {
+    transform: translate3d(-4.5px, 0, 0);
+  }
+  60% {
+    transform: translate3d(3px, 0, 0);
+  }
+  76% {
+    transform: translate3d(-1.5px, 0, 0);
+  }
+  88% {
+    transform: translate3d(0.75px, 0, 0);
+  }
+}
+
+@keyframes msm-unsaved-shake-b {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  14% {
+    transform: translate3d(-7px, 0, 0);
+  }
+  28% {
+    transform: translate3d(6px, 0, 0);
+  }
+  44% {
+    transform: translate3d(-4.5px, 0, 0);
+  }
+  60% {
+    transform: translate3d(3px, 0, 0);
+  }
+  76% {
+    transform: translate3d(-1.5px, 0, 0);
+  }
+  88% {
+    transform: translate3d(0.75px, 0, 0);
+  }
+}
+
+.msm-unsaved-bar-enter {
+  animation: msm-unsaved-bar-in calc(0.24s * var(--msm-anim-speed)) cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.msm-unsaved-shake-a {
+  animation: msm-unsaved-shake-a calc(0.44s * var(--msm-anim-speed)) cubic-bezier(0.36, 0.07, 0.19, 0.97);
+  will-change: transform;
+}
+
+.msm-unsaved-shake-b {
+  animation: msm-unsaved-shake-b calc(0.44s * var(--msm-anim-speed)) cubic-bezier(0.36, 0.07, 0.19, 0.97);
+  will-change: transform;
+}
+
 /* Reduced Motion Respect */
 .msm-reduced-motion *,
 .msm-reduced-motion *::before,

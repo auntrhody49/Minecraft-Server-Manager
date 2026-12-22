@@ -23,12 +23,23 @@ interface ConsoleWaiter {
   timer: NodeJS.Timeout;
 }
 
+export interface ServerStopEvent {
+  serverId: string;
+  exitCode: number | null;
+  wasStopRequested: boolean;
+  isRestart: boolean;
+  isCrash: boolean;
+  uptimeSec: number;
+  hadPlayers: boolean;
+}
+
 interface ManagedServerRuntime {
   serverId: string;
   status: ServerStatus;
   proc: ChildProcess | null;
   pid?: number;
   startedAt?: number;
+  hadPlayersThisSession: boolean;
   exitCode?: number | null;
   stopRequested: boolean;
   restartAfterStop: boolean;
@@ -51,10 +62,119 @@ function stripAnsi(text: string): string {
   return text.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, '');
 }
 
+/**
+ * Builds a strictly PID-scoped PowerShell metrics script that ONLY queries the
+ * managed Minecraft server PID(s) (and for script-mode launchers, their direct
+ * child tree via WQL-filtered Win32_Process). Never enumerates or opens handles
+ * to unrelated system processes or games.
+ */
+export function buildIsolatedMetricsScript(
+  entries: Array<{ pid: number; includeChildren: boolean }>,
+): string {
+  const valid = entries.filter((e) => Number.isInteger(e.pid) && e.pid > 0);
+  const directPids = valid.filter((e) => !e.includeChildren).map((e) => e.pid);
+  const treePids = valid.filter((e) => e.includeChildren).map((e) => e.pid);
+
+  if (directPids.length === 0 && treePids.length === 0) {
+    return '';
+  }
+
+  // Fast path: direct Java launches have a single known PID — query strictly by -Id only.
+  if (treePids.length === 0) {
+    return `
+$out = @(Get-Process -Id ${directPids.join(',')} -ErrorAction SilentlyContinue) | ForEach-Object {
+  [PSCustomObject]@{
+    Id = [int]$_.Id
+    WorkingSet64 = [int64]$_.WorkingSet64
+    CPU = if ($null -ne $_.CPU) { [math]::Round([double]$_.CPU, 4) } else { 0 }
+  }
+}
+if ($out) { $out | ConvertTo-Json -Compress }
+`;
+  }
+
+  const directBlock =
+    directPids.length > 0
+      ? `
+foreach ($p in @(Get-Process -Id ${directPids.join(',')} -ErrorAction SilentlyContinue)) {
+  $results.Add([PSCustomObject]@{
+    Id = [int]$p.Id
+    WorkingSet64 = [int64]$p.WorkingSet64
+    CPU = if ($null -ne $p.CPU) { [math]::Round([double]$p.CPU, 4) } else { 0 }
+  })
+}
+`
+      : '';
+
+  return `
+$results = New-Object System.Collections.Generic.List[object]
+${directBlock}
+foreach ($r in @(${treePids.join(',')})) {
+  $seen = New-Object System.Collections.Generic.HashSet[int]
+  $frontier = New-Object System.Collections.Generic.List[int]
+  [void]$seen.Add([int]$r)
+  [void]$frontier.Add([int]$r)
+  $mem = [int64]0
+  $cpu = [double]0
+  $found = $false
+  $depth = 0
+  while ($frontier.Count -gt 0 -and $depth -lt 4) {
+    $depth++
+    $filter = ($frontier | ForEach-Object { "ProcessId=$_ OR ParentProcessId=$_" }) -join ' OR '
+    $rows = @(Get-CimInstance -ClassName Win32_Process -Filter $filter -Property ProcessId,ParentProcessId,WorkingSetSize,KernelModeTime,UserModeTime -ErrorAction SilentlyContinue)
+    $nextFrontier = New-Object System.Collections.Generic.List[int]
+    foreach ($row in $rows) {
+      $pidVal = [int]$row.ProcessId
+      $ppidVal = [int]$row.ParentProcessId
+      if ($frontier.Contains($pidVal)) {
+        $found = $true
+        if ($null -ne $row.WorkingSetSize) { $mem += [int64]$row.WorkingSetSize }
+        $k = if ($null -ne $row.KernelModeTime) { [double]$row.KernelModeTime } else { 0 }
+        $u = if ($null -ne $row.UserModeTime) { [double]$row.UserModeTime } else { 0 }
+        $cpu += ($k + $u) / 10000000.0
+      } elseif ($seen.Contains($ppidVal) -and -not $seen.Contains($pidVal)) {
+        [void]$seen.Add($pidVal)
+        [void]$nextFrontier.Add($pidVal)
+      }
+    }
+    $frontier = $nextFrontier
+  }
+  if (-not $found) {
+    $fallback = Get-Process -Id $r -ErrorAction SilentlyContinue
+    if ($fallback) {
+      $found = $true
+      $mem = [int64]$fallback.WorkingSet64
+      $cpu = if ($null -ne $fallback.CPU) { [double]$fallback.CPU } else { 0 }
+    }
+  }
+  if ($found) {
+    $results.Add([PSCustomObject]@{ Id = [int]$r; WorkingSet64 = $mem; CPU = [math]::Round($cpu, 4) })
+  }
+}
+if ($results.Count -gt 0) { $results | ConvertTo-Json -Compress }
+`;
+}
+
 export class ProcessManager {
   private readonly runtimes = new Map<string, ManagedServerRuntime>();
+  private readonly stopListeners = new Set<(event: ServerStopEvent) => Promise<void> | void>();
   private metricsTimer: NodeJS.Timeout | null = null;
   private pingTimer: NodeJS.Timeout | null = null;
+  private metricsPollInFlight = false;
+
+  onServerStopped(listener: (event: ServerStopEvent) => Promise<void> | void): () => void {
+    this.stopListeners.add(listener);
+    return () => {
+      this.stopListeners.delete(listener);
+    };
+  }
+
+  private async emitServerStopped(event: ServerStopEvent): Promise<void> {
+    if (this.stopListeners.size === 0) return;
+    await Promise.allSettled(
+      Array.from(this.stopListeners).map((listener) => Promise.resolve(listener(event))),
+    );
+  }
 
   constructor(
     private readonly store: DataStore,
@@ -83,6 +203,7 @@ export class ProcessManager {
         serverId,
         status: 'stopped',
         proc: null,
+        hadPlayersThisSession: false,
         stopRequested: false,
         restartAfterStop: false,
         cpuPercent: 0,
@@ -152,6 +273,7 @@ export class ProcessManager {
       const joinMatch = /:\s+([A-Za-z0-9_]{3,16}) joined the game/.exec(clean);
       if (joinMatch?.[1]) {
         const name = joinMatch[1];
+        rt.hadPlayersThisSession = true;
         rt.onlinePlayers.set(name.toLowerCase(), {
           name,
           joinedAt: new Date().toISOString(),
@@ -307,6 +429,7 @@ export class ProcessManager {
     rt.status = 'starting';
     rt.stopRequested = false;
     rt.restartAfterStop = false;
+    rt.hadPlayersThisSession = false;
     rt.exitCode = null;
     rt.onlinePlayers.clear();
     rt.cpuPercent = 0;
@@ -409,10 +532,15 @@ export class ProcessManager {
 
       const wasStopRequested = rt.stopRequested;
       const shouldRestart = rt.restartAfterStop;
+      const uptimeSec = rt.startedAt ? Math.max(0, Math.floor((Date.now() - rt.startedAt) / 1000)) : 0;
+      const hadPlayers = rt.hadPlayersThisSession;
       rt.stopRequested = false;
       rt.restartAfterStop = false;
+      rt.startedAt = undefined;
+      rt.hadPlayersThisSession = false;
 
-      if (wasStopRequested || code === 0) {
+      const isCrash = !wasStopRequested && code !== 0;
+      if (!isCrash) {
         rt.status = 'stopped';
         this.appendConsole(serverId, 'system', `Server stopped cleanly (exit code ${code ?? 0}).`);
       } else {
@@ -422,30 +550,15 @@ export class ProcessManager {
 
       void this.broadcastState(serverId);
 
-      if (shouldRestart) {
-        setTimeout(() => {
-          void this.startServer(serverId).catch((err) => {
-            this.appendConsole(serverId, 'system', `Restart failed: ${(err as Error).message}`);
-          });
-        }, 1500);
-        return;
-      }
-
-      // Auto-restart on crash with loop protection (max 3 restarts within 5 minutes)
+      // Determine whether crash auto-restart will kick in
       const latestServer = this.store.getServer(serverId);
-      if (!wasStopRequested && code !== 0 && latestServer?.autoRestartOnCrash) {
+      let willAutoRestartCrash = false;
+      if (!shouldRestart && isCrash && latestServer?.autoRestartOnCrash) {
         const now = Date.now();
         rt.crashTimestamps = rt.crashTimestamps.filter((ts) => now - ts < 5 * 60 * 1000);
         rt.crashTimestamps.push(now);
         if (rt.crashTimestamps.length <= 3) {
-          this.appendConsole(
-            serverId,
-            'system',
-            `Auto-restarting after crash in 5s (attempt ${rt.crashTimestamps.length}/3)...`,
-          );
-          setTimeout(() => {
-            void this.startServer(serverId).catch(() => {});
-          }, 5000);
+          willAutoRestartCrash = true;
         } else {
           this.appendConsole(
             serverId,
@@ -454,6 +567,43 @@ export class ProcessManager {
           );
         }
       }
+
+      const stopEvent: ServerStopEvent = {
+        serverId,
+        exitCode: code,
+        wasStopRequested,
+        isRestart: shouldRestart || willAutoRestartCrash,
+        isCrash,
+        uptimeSec,
+        hadPlayers,
+      };
+
+      if (shouldRestart) {
+        void this.emitServerStopped(stopEvent).finally(() => {
+          setTimeout(() => {
+            void this.startServer(serverId).catch((err) => {
+              this.appendConsole(serverId, 'system', `Restart failed: ${(err as Error).message}`);
+            });
+          }, 1500);
+        });
+        return;
+      }
+
+      if (willAutoRestartCrash) {
+        this.appendConsole(
+          serverId,
+          'system',
+          `Auto-restarting after crash in 5s (attempt ${rt.crashTimestamps.length}/3)...`,
+        );
+        void this.emitServerStopped(stopEvent).finally(() => {
+          setTimeout(() => {
+            void this.startServer(serverId).catch(() => {});
+          }, 5000);
+        });
+        return;
+      }
+
+      void this.emitServerStopped(stopEvent);
     });
   }
 
@@ -557,58 +707,48 @@ export class ProcessManager {
   }
 
   /**
-   * Batched lightweight Windows process metric collector: queries all running
-   * server PIDs in a single PowerShell call every 3 seconds.
+   * Batched lightweight Windows process metric collector: queries ONLY our own
+   * running Minecraft server PID(s) in a single PowerShell call every 3 seconds
+   * without enumerating or touching any unrelated system processes.
    */
   private async pollProcessMetrics(): Promise<void> {
-    const activeEntries: Array<{ serverId: string; pid: number; rt: ManagedServerRuntime }> = [];
+    if (this.metricsPollInFlight) return;
+
+    const activeEntries: Array<{
+      serverId: string;
+      pid: number;
+      includeChildren: boolean;
+      rt: ManagedServerRuntime;
+    }> = [];
     for (const [serverId, rt] of this.runtimes.entries()) {
-      if (rt.proc && rt.pid && (rt.status === 'running' || rt.status === 'starting' || rt.status === 'stopping')) {
-        activeEntries.push({ serverId, pid: rt.pid, rt });
+      if (
+        rt.proc &&
+        rt.pid &&
+        Number.isInteger(rt.pid) &&
+        rt.pid > 0 &&
+        (rt.status === 'running' || rt.status === 'starting' || rt.status === 'stopping')
+      ) {
+        const profile = this.store.getServer(serverId);
+        activeEntries.push({
+          serverId,
+          pid: rt.pid,
+          includeChildren: profile?.launch.mode === 'script',
+          rt,
+        });
       }
     }
     if (activeEntries.length === 0) return;
 
-    const pidList = activeEntries.map((e) => e.pid).join(',');
-    const psScript = `
-$roots = @(${pidList})
-$all = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId, ParentProcessId
-$procs = Get-Process -ErrorAction SilentlyContinue | Select-Object Id, WorkingSet64, CPU
-$byId = @{}
-foreach ($p in $procs) { $byId[$p.Id] = $p }
-$out = foreach ($r in $roots) {
-  $tree = New-Object System.Collections.Generic.HashSet[int]
-  [void]$tree.Add([int]$r)
-  $added = $true
-  while ($added) {
-    $added = $false
-    foreach ($row in $all) {
-      if ($tree.Contains([int]$row.ParentProcessId) -and -not $tree.Contains([int]$row.ProcessId)) {
-        [void]$tree.Add([int]$row.ProcessId)
-        $added = $true
-      }
-    }
-  }
-  $mem = [int64]0
-  $cpu = [double]0
-  $found = $false
-  foreach ($tid in $tree) {
-    if ($byId.ContainsKey($tid)) {
-      $found = $true
-      $mem += [int64]$byId[$tid].WorkingSet64
-      if ($null -ne $byId[$tid].CPU) { $cpu += [double]$byId[$tid].CPU }
-    }
-  }
-  if ($found) { [PSCustomObject]@{ Id = [int]$r; WorkingSet64 = $mem; CPU = $cpu } }
-}
-if ($out) { $out | ConvertTo-Json -Compress }
-`;
+    const psScript = buildIsolatedMetricsScript(activeEntries);
+    if (!psScript) return;
 
+    this.metricsPollInFlight = true;
     execFile(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-Command', psScript],
-      { timeout: 2500 },
+      { timeout: 2500, windowsHide: true },
       (err, stdout) => {
+        this.metricsPollInFlight = false;
         if (err || !stdout.trim()) return;
         try {
           const parsed = JSON.parse(stdout.trim()) as
@@ -669,6 +809,9 @@ if ($out) { $out | ConvertTo-Json -Compress }
 
       if (rt.status === 'starting') {
         rt.status = 'running';
+      }
+      if (ping.playersOnline > 0) {
+        rt.hadPlayersThisSession = true;
       }
       if (ping.samplePlayers.length > 0) {
         const nextMap = new Map<string, OnlinePlayer>();

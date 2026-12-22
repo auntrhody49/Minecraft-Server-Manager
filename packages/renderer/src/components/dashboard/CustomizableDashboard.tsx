@@ -47,6 +47,7 @@ import {
 import { useAppStore } from '../../stores/useAppStore';
 import { ConsoleView } from '../console/ConsoleView';
 import { AnimatedCheckmark, useCompletedPulse } from '../ui/AnimatedCheckmark';
+import { UnsavedChangesBar } from '../ui/UnsavedChangesBar';
 import { SparklineChart } from './SparklineChart';
 
 interface CustomizableDashboardProps {
@@ -78,7 +79,9 @@ export function CustomizableDashboard({
   const [editLayout, setEditLayout] = useState(false);
   const [widgets, setWidgets] = useState<DashboardWidgetLayout[]>(server.ui.widgets);
   const [propsEntries, setPropsEntries] = useState<Record<string, string>>({});
+  const [savedPropsEntries, setSavedPropsEntries] = useState<Record<string, string>>({});
   const [dirtyProps, setDirtyProps] = useState(false);
+  const [savingProps, setSavingProps] = useState(false);
   const [backups, setBackups] = useState<BackupRecord[]>([]);
   const [schedules, setSchedules] = useState<ScheduleTask[]>([]);
   const [savingLayout, setSavingLayout] = useState(false);
@@ -103,6 +106,7 @@ export function CustomizableDashboard({
       void api.getProperties(server.id).then((res) => {
         if (active) {
           setPropsEntries(res.entries);
+          setSavedPropsEntries(res.entries);
           setDirtyProps(false);
         }
       }).catch(() => {});
@@ -193,12 +197,15 @@ export function CustomizableDashboard({
   };
 
   const savePinnedProps = async () => {
+    setSavingProps(true);
     try {
       const subset: Record<string, string> = {};
       for (const k of server.ui.pinnedProperties) {
         if (propsEntries[k] !== undefined) subset[k] = propsEntries[k]!;
       }
-      await api.saveProperties(server.id, { entries: subset });
+      const saved = await api.saveProperties(server.id, { entries: subset });
+      setPropsEntries(saved.entries);
+      setSavedPropsEntries(saved.entries);
       setDirtyProps(false);
       pinnedPulse.trigger();
       pushToast({
@@ -208,6 +215,34 @@ export function CustomizableDashboard({
       });
     } catch (err) {
       pushToast({ level: 'error', title: 'Save Failed', message: (err as Error).message });
+    } finally {
+      setSavingProps(false);
+    }
+  };
+
+  const savedSortedWidgets = useMemo(
+    () => [...server.ui.widgets].sort((a, b) => a.order - b.order),
+    [server.ui.widgets],
+  );
+  const isLayoutDirty = useMemo(
+    () => editLayout && JSON.stringify(sortedWidgets) !== JSON.stringify(savedSortedWidgets),
+    [editLayout, sortedWidgets, savedSortedWidgets],
+  );
+  const isDashboardDirty = dirtyProps || isLayoutDirty;
+
+  const handleSaveDashboard = async () => {
+    if (dirtyProps) await savePinnedProps();
+    if (isLayoutDirty) await saveLayout();
+  };
+
+  const handleRevertDashboard = () => {
+    if (dirtyProps) {
+      setPropsEntries({ ...savedPropsEntries });
+      setDirtyProps(false);
+    }
+    if (editLayout) {
+      setWidgets([...savedSortedWidgets]);
+      setEditLayout(false);
     }
   };
 
@@ -541,7 +576,9 @@ export function CustomizableDashboard({
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-slate-100 truncate">{t.name}</div>
                     <div className="text-[11px] text-slate-500">
-                      Next: {t.nextRunAt ? new Date(t.nextRunAt).toLocaleString() : t.cron}
+                      {t.trigger === 'on-server-stop'
+                        ? 'Triggers on server stop'
+                        : `Next: ${t.nextRunAt ? new Date(t.nextRunAt).toLocaleString() : t.cron}`}
                     </div>
                   </div>
                   <button
@@ -656,7 +693,7 @@ export function CustomizableDashboard({
   ).filter((w) => widgetPermOk(w.id));
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 pb-20">
       {/* Dashboard Toolbar */}
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2 text-xs text-slate-400">
@@ -811,6 +848,16 @@ export function CustomizableDashboard({
           );
         })}
       </div>
+
+      <UnsavedChangesBar
+        dirty={isDashboardDirty}
+        saving={savingLayout || savingProps}
+        saved={layoutPulse.completed || pinnedPulse.completed}
+        accentColor={accent}
+        saveLabel={isLayoutDirty && !dirtyProps ? 'Save Layout' : 'Save Changes'}
+        onSave={handleSaveDashboard}
+        onRevert={handleRevertDashboard}
+      />
     </div>
   );
 }

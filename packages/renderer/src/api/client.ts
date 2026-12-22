@@ -11,6 +11,7 @@ import type {
   GoogleDriveQuota,
   JavaInstallation,
   ModOrPluginItem,
+  ModsPluginsSummary,
   OnlinePlayer,
   PeerServerGrant,
   PlayerListsData,
@@ -263,9 +264,12 @@ export const api = {
 
   // Mods & Plugins
   listMods: (id: string, kind?: 'mods' | 'plugins') =>
-    request<{ folder: string; fullFolderPath: string; items: ModOrPluginItem[] }>(
-      `/api/servers/${id}/mods${kind ? `?kind=${kind}` : ''}`,
-    ),
+    request<{
+      folder: string;
+      fullFolderPath: string;
+      items: ModOrPluginItem[];
+      summary?: ModsPluginsSummary;
+    }>(`/api/servers/${id}/mods${kind ? `?kind=${kind}` : ''}`),
   toggleMod: (id: string, fileName: string, kind?: 'mods' | 'plugins') =>
     request<{ fileName: string; enabled: boolean }>(`/api/servers/${id}/mods/toggle`, {
       method: 'POST',
@@ -328,6 +332,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  scanBackups: (id: string) =>
+    request<{ imported: number; total: number }>(`/api/servers/${id}/backups/scan`, {
+      method: 'POST',
+    }),
   verifyBackup: (id: string, backupId: string) =>
     request<{ valid: boolean; sha256Matches: boolean; entryCount: number; error?: string }>(
       `/api/servers/${id}/backups/${backupId}/verify`,
@@ -335,13 +343,17 @@ export const api = {
     ),
   uploadBackupToCloud: (id: string, backupId: string) =>
     request<BackupRecord>(`/api/servers/${id}/backups/${backupId}/upload`, { method: 'POST' }),
+  downloadBackupFromCloud: (id: string, backupId: string) =>
+    request<BackupRecord>(`/api/servers/${id}/backups/${backupId}/download`, { method: 'POST' }),
   restoreBackup: (id: string, backupId: string, confirmationText: string) =>
     request<{ ok: boolean; safetyBackupId: string; restoredFiles: number }>(
       `/api/servers/${id}/backups/${backupId}/restore`,
       { method: 'POST', body: JSON.stringify({ confirmationText }) },
     ),
   deleteBackup: (id: string, backupId: string) =>
-    request<{ ok: boolean }>(`/api/servers/${id}/backups/${backupId}`, { method: 'DELETE' }),
+    request<{ ok: boolean; keptCloudRecord?: boolean }>(`/api/servers/${id}/backups/${backupId}`, {
+      method: 'DELETE',
+    }),
 
   beginGdriveAuth: () =>
     request<{ authUrl: string; redirectUri: string }>('/api/cloud/gdrive/auth-url', { method: 'POST' }),

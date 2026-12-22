@@ -78,9 +78,16 @@ export function UpdateBanner() {
           <div className="min-w-0">
             <div className="text-xs font-semibold text-white flex items-center gap-2 flex-wrap">
               {status.state === 'available' && (
-                <span>
-                  Update Available:{' '}
-                  <span className="text-emerald-300 font-mono">v{status.latestVersion}</span>
+                <span className="flex items-center gap-1.5 flex-wrap">
+                  <span>
+                    Update Available:{' '}
+                    <span className="text-emerald-300 font-mono">v{status.latestVersion}</span>
+                  </span>
+                  {status.isPrerelease && (
+                    <span className="text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/35 text-amber-200">
+                      Pre-release
+                    </span>
+                  )}
                 </span>
               )}
               {status.state === 'downloading' && (

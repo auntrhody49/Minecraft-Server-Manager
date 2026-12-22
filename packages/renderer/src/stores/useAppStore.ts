@@ -40,6 +40,8 @@ interface AppStore {
   activeView: ActiveView;
   showImportModal: boolean;
   toasts: ToastItem[];
+  hasUnsavedChanges: boolean;
+  unsavedShakeSeq: number;
 
   bootstrap: () => Promise<void>;
   refreshServers: () => Promise<void>;
@@ -47,8 +49,11 @@ interface AppStore {
   refreshSystemInfo: () => Promise<void>;
   loadConsole: (serverId: string) => Promise<void>;
   clearConsoleLocal: (serverId: string) => void;
-  setActiveView: (view: ActiveView) => void;
-  selectServer: (serverId: string, tab?: ServerTabId) => void;
+  setActiveView: (view: ActiveView, force?: boolean) => void;
+  selectServer: (serverId: string, tab?: ServerTabId, force?: boolean) => void;
+  setHasUnsavedChanges: (dirty: boolean) => void;
+  triggerUnsavedShake: () => void;
+  guardNavigation: (proceed: () => void) => boolean;
   setShowImportModal: (open: boolean) => void;
   reorderServersOptimistic: (orderedIds: string[]) => Promise<void>;
   applyAppearanceLocal: (appearance: AppCustomizationConfig) => void;
@@ -60,6 +65,14 @@ interface AppStore {
 let wsRef: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let didInitialRoute = false;
+
+function isSameActiveView(a: ActiveView, b: ActiveView): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === 'server' && b.kind === 'server') {
+    return a.serverId === b.serverId && a.tab === b.tab;
+  }
+  return true;
+}
 
 export const useAppStore = create<AppStore>((set, get) => ({
   connected: false,
@@ -75,6 +88,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
   activeView: { kind: 'hub' },
   showImportModal: false,
   toasts: [],
+  hasUnsavedChanges: false,
+  unsavedShakeSeq: 0,
 
   pushToast: (toast) => {
     const toastCfg = get().settings?.appearance?.toasts;
@@ -118,12 +133,44 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
   },
 
-  setActiveView: (activeView) => set({ activeView }),
+  setHasUnsavedChanges: (hasUnsavedChanges) => {
+    if (get().hasUnsavedChanges !== hasUnsavedChanges) {
+      set({ hasUnsavedChanges });
+    }
+  },
 
-  selectServer: (serverId, tab) => {
+  triggerUnsavedShake: () => {
+    set((s) => ({ unsavedShakeSeq: s.unsavedShakeSeq + 1 }));
+  },
+
+  guardNavigation: (proceed) => {
+    if (get().hasUnsavedChanges) {
+      get().triggerUnsavedShake();
+      return false;
+    }
+    proceed();
+    return true;
+  },
+
+  setActiveView: (activeView, force = false) => {
+    if (isSameActiveView(get().activeView, activeView)) return;
+    if (!force && get().hasUnsavedChanges) {
+      get().triggerUnsavedShake();
+      return;
+    }
+    set(force ? { activeView, hasUnsavedChanges: false } : { activeView });
+  },
+
+  selectServer: (serverId, tab, force = false) => {
     const server = get().servers.find((s) => s.id === serverId);
     const defaultTab = tab ?? server?.ui.visibleTabs[0] ?? 'dashboard';
-    set({ activeView: { kind: 'server', serverId, tab: defaultTab } });
+    const nextView: ActiveView = { kind: 'server', serverId, tab: defaultTab };
+    if (isSameActiveView(get().activeView, nextView)) return;
+    if (!force && get().hasUnsavedChanges) {
+      get().triggerUnsavedShake();
+      return;
+    }
+    set(force ? { activeView: nextView, hasUnsavedChanges: false } : { activeView: nextView });
     void get().loadConsole(serverId);
     try {
       localStorage.setItem('msm_last_server_id', serverId);
@@ -271,10 +318,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
                 },
               }));
               if (event.progress.phase === 'done') {
+                const msg = event.progress.message || '';
+                const title = msg.startsWith('Downloaded')
+                  ? 'Cloud Download Complete'
+                  : msg.startsWith('Restore')
+                    ? 'Restore Complete'
+                    : msg.startsWith('Google Drive upload')
+                      ? 'Cloud Upload Complete'
+                      : 'Backup Complete';
                 get().pushToast({
                   level: 'success',
-                  title: 'Backup Complete',
-                  message: event.progress.message,
+                  title,
+                  message: msg,
                 });
               } else if (event.progress.phase === 'error') {
                 get().pushToast({

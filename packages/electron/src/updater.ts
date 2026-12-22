@@ -8,8 +8,10 @@ import { app, type BrowserWindow } from 'electron';
 import {
   assertSafeHttpsUrl,
   compareVersions,
+  isPrereleaseVersion,
   normalizeVersion,
   parseChecksumForAsset,
+  pickLatestEligibleRelease,
   verifySha256ConstantTime,
 } from './updaterUtils';
 
@@ -35,7 +37,9 @@ export interface UpdateStatus {
   state: UpdateStateKind;
   repo: string;
   currentVersion: string;
+  includePrereleases: boolean;
   latestVersion?: string;
+  isPrerelease?: boolean;
   releaseUrl?: string;
   releaseNotes?: string;
   publishedAt?: string;
@@ -285,11 +289,8 @@ function buildUpdateTrampolineCmd(electronPid: number, daemonPid?: number): stri
 }
 
 export class AppUpdater {
-  private status: UpdateStatus = {
-    state: 'idle',
-    repo: UPDATE_GITHUB_REPO,
-    currentVersion: app.getVersion(),
-  };
+  private status: UpdateStatus;
+  private includePrereleases: boolean;
   private latestRelease: GithubRelease | null = null;
   private intervalTimer: NodeJS.Timeout | null = null;
   private startupTimer: NodeJS.Timeout | null = null;
@@ -297,10 +298,28 @@ export class AppUpdater {
   constructor(
     private readonly getWindow: () => BrowserWindow | null,
     private readonly onBeforeInstallQuit: () => { daemonPid?: number },
-  ) {}
+    initialIncludePrereleases?: boolean,
+  ) {
+    const currentVersion = app.getVersion();
+    this.includePrereleases =
+      typeof initialIncludePrereleases === 'boolean'
+        ? initialIncludePrereleases
+        : isPrereleaseVersion(currentVersion);
+    this.status = {
+      state: 'idle',
+      repo: UPDATE_GITHUB_REPO,
+      currentVersion,
+      includePrereleases: this.includePrereleases,
+    };
+  }
 
   getStatus(): UpdateStatus {
     return { ...this.status };
+  }
+
+  setIncludePrereleases(enabled: boolean): UpdateStatus {
+    this.includePrereleases = Boolean(enabled);
+    return this.setStatus({ includePrereleases: this.includePrereleases });
   }
 
   private setStatus(patch: Partial<UpdateStatus>): UpdateStatus {
@@ -309,6 +328,7 @@ export class AppUpdater {
       ...patch,
       currentVersion: app.getVersion(),
       repo: UPDATE_GITHUB_REPO,
+      includePrereleases: this.includePrereleases,
     };
     const win = this.getWindow();
     if (win && !win.isDestroyed()) {
@@ -347,7 +367,9 @@ export class AppUpdater {
     }
 
     try {
-      const apiUrl = `https://api.github.com/repos/${UPDATE_GITHUB_REPO}/releases/latest`;
+      const apiUrl = this.includePrereleases
+        ? `https://api.github.com/repos/${UPDATE_GITHUB_REPO}/releases?per_page=15`
+        : `https://api.github.com/repos/${UPDATE_GITHUB_REPO}/releases/latest`;
       const res = await httpsGetBuffer(apiUrl, 5, true);
 
       // 404 simply means no published release exists yet in the GitHub repository
@@ -357,6 +379,7 @@ export class AppUpdater {
           state: 'up-to-date',
           lastCheckedAt: new Date().toISOString(),
           latestVersion: app.getVersion(),
+          isPrerelease: undefined,
           error: undefined,
         });
       }
@@ -365,12 +388,21 @@ export class AppUpdater {
         throw new Error(`GitHub returned HTTP ${res.status}`);
       }
 
-      const release = JSON.parse(res.body.toString('utf8')) as GithubRelease;
-      if (release.draft || release.prerelease || !Array.isArray(release.assets)) {
+      const rawParsed = JSON.parse(res.body.toString('utf8')) as GithubRelease | GithubRelease[];
+      const candidates = Array.isArray(rawParsed) ? rawParsed : [rawParsed];
+      const release = pickLatestEligibleRelease(
+        candidates,
+        this.includePrereleases,
+        UPDATE_ASSET_NAME,
+      );
+
+      if (!release) {
         this.latestRelease = null;
         return this.setStatus({
           state: 'up-to-date',
           lastCheckedAt: new Date().toISOString(),
+          latestVersion: app.getVersion(),
+          isPrerelease: undefined,
           error: undefined,
         });
       }
@@ -379,15 +411,13 @@ export class AppUpdater {
       const safeReleaseUrl = release.html_url
         ? assertSafeHttpsUrl(release.html_url, undefined, true)
         : `https://github.com/${UPDATE_GITHUB_REPO}/releases`;
-      const hasInstaller = release.assets.some(
-        (a) => a.name.toLowerCase() === UPDATE_ASSET_NAME.toLowerCase(),
-      );
 
-      if (compareVersions(latestVer, app.getVersion()) > 0 && hasInstaller) {
+      if (compareVersions(latestVer, app.getVersion()) > 0) {
         this.latestRelease = release;
         return this.setStatus({
           state: 'available',
           latestVersion: latestVer,
+          isPrerelease: Boolean(release.prerelease),
           releaseUrl: safeReleaseUrl,
           releaseNotes: release.body || '',
           publishedAt: release.published_at,
@@ -400,6 +430,7 @@ export class AppUpdater {
       return this.setStatus({
         state: 'up-to-date',
         latestVersion: latestVer,
+        isPrerelease: Boolean(release.prerelease),
         releaseUrl: safeReleaseUrl,
         lastCheckedAt: new Date().toISOString(),
         error: undefined,

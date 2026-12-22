@@ -19,6 +19,46 @@ export function normalizeVersion(ver: string): string {
 }
 
 /**
+ * Returns true if the version represents a pre-1.0 development build (`0.x.y`)
+ * or carries a SemVer prerelease suffix (e.g. `-alpha.1`, `-beta.2`).
+ */
+export function isPrereleaseVersion(ver: string): boolean {
+  const trimmed = ver.trim().replace(/^v/i, '');
+  if (/-[0-9A-Za-z.-]+/.test(trimmed)) return true;
+  const major = parseInt(normalizeVersion(trimmed).split('.')[0] || '0', 10);
+  return major === 0;
+}
+
+export interface GithubReleaseLike {
+  tag_name: string;
+  draft?: boolean;
+  prerelease?: boolean;
+  assets: Array<{ name: string }>;
+}
+
+/**
+ * Picks the highest-version eligible release that contains the required installer asset.
+ */
+export function pickLatestEligibleRelease<T extends GithubReleaseLike>(
+  releases: T[],
+  includePrereleases: boolean,
+  assetName: string,
+): T | null {
+  const targetLower = assetName.toLowerCase();
+  const eligible = releases.filter((r) => {
+    if (!r || r.draft) return false;
+    if (!includePrereleases && r.prerelease) return false;
+    if (!Array.isArray(r.assets)) return false;
+    return r.assets.some((a) => a.name.toLowerCase() === targetLower);
+  });
+
+  if (eligible.length === 0) return null;
+
+  eligible.sort((a, b) => compareVersions(b.tag_name, a.tag_name));
+  return eligible[0] ?? null;
+}
+
+/**
  * Returns >0 if `a` is newer than `b`, <0 if older, 0 if equal.
  */
 export function compareVersions(a: string, b: string): number {

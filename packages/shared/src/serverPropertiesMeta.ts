@@ -25,7 +25,7 @@ export const PROPERTY_CATEGORY_LABELS: Record<PropertyCategory, string> = {
   network: 'Network & Status',
   performance: 'Performance & Ticks',
   security: 'Security & Players',
-  rcon: 'RCON, Query & Management',
+  rcon: 'RCON & Query Management',
   advanced: 'Advanced / Version-Specific',
 };
 

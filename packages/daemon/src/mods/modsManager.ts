@@ -3,7 +3,7 @@ import path from 'node:path';
 import yaml from 'js-yaml';
 import * as TOML from 'smol-toml';
 import yauzl from 'yauzl';
-import type { ModOrPluginItem, ServerLoader } from '@msm/shared';
+import type { ModOrPluginItem, ModsPluginsSummary, ServerLoader } from '@msm/shared';
 
 interface JarMetadata {
   loaderDetected?: ServerLoader;
@@ -151,6 +151,66 @@ function inspectJarMetadata(jarPath: string): Promise<JarMetadata> {
   });
 }
 
+export function getPrimaryEcosystem(loader: ServerLoader): 'mods' | 'plugins' | 'none' {
+  if (loader === 'paper' || loader === 'purpur' || loader === 'spigot') {
+    return 'plugins';
+  }
+  if (loader === 'fabric' || loader === 'forge' || loader === 'neoforge') {
+    return 'mods';
+  }
+  return 'none';
+}
+
+function inspectJarFolderStats(dirPath: string): { exists: boolean; count: number } {
+  try {
+    if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) {
+      return { exists: false, count: 0 };
+    }
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    let count = 0;
+    for (const entry of entries) {
+      if (entry.isFile() && (/\.jar$/i.test(entry.name) || /\.jar\.disabled$/i.test(entry.name))) {
+        count++;
+      }
+    }
+    return { exists: true, count };
+  } catch {
+    return { exists: false, count: 0 };
+  }
+}
+
+/**
+ * Inspects native `mods/` and `plugins/` presence without modifying folders,
+ * detecting whether the server also has an inactive folder from previous software
+ * (e.g. a Fabric server that still has a leftover `plugins/` directory from Paper).
+ */
+export function getModsPluginsSummary(serverRoot: string, loader: ServerLoader): ModsPluginsSummary {
+  const root = path.resolve(serverRoot);
+  const primaryKind = getPrimaryEcosystem(loader);
+  const secondaryKind: 'mods' | 'plugins' | null =
+    primaryKind === 'mods' ? 'plugins' : primaryKind === 'plugins' ? 'mods' : null;
+
+  const modsStats = inspectJarFolderStats(path.join(root, 'mods'));
+  const pluginsStats = inspectJarFolderStats(path.join(root, 'plugins'));
+
+  const hasInactiveOppositeFolder =
+    primaryKind === 'mods'
+      ? pluginsStats.exists
+      : primaryKind === 'plugins'
+        ? modsStats.exists
+        : false;
+
+  return {
+    primaryKind,
+    secondaryKind,
+    modsDirExists: modsStats.exists,
+    pluginsDirExists: pluginsStats.exists,
+    modsCount: modsStats.count,
+    pluginsCount: pluginsStats.count,
+    hasInactiveOppositeFolder,
+  };
+}
+
 function getTargetFolderName(loader: ServerLoader, overrideKind?: 'mods' | 'plugins'): { folder: 'mods' | 'plugins'; kind: 'mod' | 'plugin' } {
   if (overrideKind === 'plugins') return { folder: 'plugins', kind: 'plugin' };
   if (overrideKind === 'mods') return { folder: 'mods', kind: 'mod' };
@@ -168,11 +228,17 @@ export async function listModsOrPlugins(
   serverRoot: string,
   loader: ServerLoader,
   overrideKind?: 'mods' | 'plugins',
-): Promise<{ folder: string; fullFolderPath: string; items: ModOrPluginItem[] }> {
+): Promise<{
+  folder: string;
+  fullFolderPath: string;
+  items: ModOrPluginItem[];
+  summary: ModsPluginsSummary;
+}> {
+  const summary = getModsPluginsSummary(serverRoot, loader);
   const { folder, kind } = getTargetFolderName(loader, overrideKind);
   const targetDir = path.join(path.resolve(serverRoot), folder);
   if (!fs.existsSync(targetDir)) {
-    return { folder, fullFolderPath: targetDir, items: [] };
+    return { folder, fullFolderPath: targetDir, items: [], summary };
   }
 
   const entries = fs.readdirSync(targetDir, { withFileTypes: true });
@@ -213,7 +279,7 @@ export async function listModsOrPlugins(
   }
 
   items.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
-  return { folder, fullFolderPath: targetDir, items };
+  return { folder, fullFolderPath: targetDir, items, summary };
 }
 
 /**

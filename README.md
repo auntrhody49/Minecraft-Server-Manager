@@ -7,8 +7,8 @@
   </p>
 
   <p>
-    <a href="https://github.com/auntrhody49/Minecraft-Server-Manager/releases/latest">
-      <img src="https://img.shields.io/github/v/release/auntrhody49/Minecraft-Server-Manager?style=flat-square&color=10b981&label=Latest%20Release" alt="Latest Release" />
+    <a href="https://github.com/auntrhody49/Minecraft-Server-Manager/releases">
+      <img src="https://img.shields.io/github/v/release/auntrhody49/Minecraft-Server-Manager?include_prereleases&style=flat-square&color=10b981&label=Latest%20Release" alt="Latest Release" />
     </a>
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/License-MIT-3b82f6?style=flat-square" alt="MIT License" />
@@ -56,7 +56,7 @@ Managing multiple locally hosted Minecraft servers through File Explorer, batch 
 
 ### Download the Windows Installer
 
-1. Go to the [**Releases**](https://github.com/auntrhody49/Minecraft-Server-Manager/releases/latest) page and download **`msm-installer.exe`** (and optionally `SHA256SUMS.txt`).
+1. Go to the [**Releases**](https://github.com/auntrhody49/Minecraft-Server-Manager/releases) page and download **`msm-installer.exe`** (and optionally `SHA256SUMS.txt`).
 2. *(Optional)* Verify the installer checksum in PowerShell:
    ```powershell
    Get-FileHash .\msm-installer.exe -Algorithm SHA256
@@ -88,9 +88,9 @@ Minecraft Server Manager checks GitHub Releases automatically every 6 hours (or 
 - **Customizable Per-Server UI & Settings Studio:** Full-bleed blended hero banners with adjustable blur and intensity, frosted glass surfaces, custom icons, accent themes, toggleable tabs, drag-reorderable dashboard widgets, and a 9-category global Settings panel.
 - **Live Console & Telemetry:** Batched ANSI-colored console viewer, command history, quick commands, real-time CPU/RAM sparklines, and live player list.
 - **Safe Config Editors:** Comment- and escape-preserving `server.properties` editor (supports unknown/newer keys safely) alongside YAML, TOML, and JSON config editors.
-- **Mods & Plugins Manager:** Inspect installed JAR metadata and toggle mods or plugins in place (`.jar` ↔ `.jar.disabled`) without moving folders.
+- **Mods & Plugins Manager:** Automatically detects whether your server runs mods or plugins, flags leftover inactive opposite folders with a warning tab, inspects JAR metadata, and toggles items in place (`.jar` ↔ `.jar.disabled`) without moving directories.
 - **File Browser & External Editor Integration:** Path-traversal-protected file browser with in-app quick editing, **Open in Explorer**, and one-click **Open in Notepad++**.
-- **Player Management & Cron Scheduler:** Manage operators, whitelist, and bans; schedule recurring restarts, console broadcasts, commands, and backups using standard cron expressions.
+- **Player Management & Flexible Scheduler:** Manage operators, whitelist, and bans; schedule recurring cron tasks (restarts, broadcasts, commands, backups) or event-triggered **On Server Stop** backups with uptime thresholds, restart/crash filters, player checks, and cooldowns.
 
 ---
 
@@ -102,8 +102,8 @@ Backups are engineered for maximum safety and data integrity:
 - **Two Backup Profiles:**
   - **Worlds + Configs:** Archives world directories, `server.properties`, `config/`, `serverconfig/`, and player JSON files while skipping `session.lock` and large replaceable JARs.
   - **Full Server:** Archives the entire server directory (excluding `session.lock` and nested backup folders).
-- **Live-Server Safe Flushing:** When backing up a running server, the daemon automatically executes `save-off` → `save-all flush` → writes to a `.tmp` ZIP → runs `save-on`, verifies ZIP integrity (`yauzl`) plus SHA-256 & MD5 hashes, and atomically commits the archive.
-- **Guarded Restores:** Restoring requires the server to be stopped, asks for exact server-name confirmation, and automatically creates a verified `pre-restore` safety snapshot before overwriting anything.
+- **Live-Server Safe Flushing & Deep Verification:** When backing up a running server, the daemon executes `save-off` → `save-all flush` → retries & validates readability of critical world files (`level.dat`, `*.mca`, `playerdata`) → writes to a `.tmp` ZIP → runs `save-on`, performs full ZIP stream CRC-32 decompression verification plus SHA-256 & MD5 hashing, and atomically commits the archive.
+- **Rollback-Atomic Restores & Cloud Recovery:** Restoring requires the server to be stopped, asks for exact server-name confirmation, automatically pulls Cloud-Only backups from Google Drive if pruned locally, creates a verified `pre-restore` safety snapshot first, and swaps world directories atomically with automatic rollback on copy failure. Also supports scanning/importing existing backup `.zip` folders.
 - **Google Drive Cloud Backup (3 Modes):**
   1. **Google Drive API v3 (Recommended):** Direct 8 MB resumable chunked uploads for multi-GB worlds with MD5 verification and minimal `drive.file` OAuth scope (only accesses folders created by the app). Works unattended even during pre-login boot.
   2. **Google Drive for Desktop Mirror:** Zero-OAuth local mirror into your synced Google Drive mount with MD5 verification.
@@ -181,7 +181,7 @@ pnpm build
 pnpm typecheck
 pnpm test
 
-# Package the standalone Windows installer (release\msm-installer.exe + release\SHA256SUMS.txt)
+# Package the standalone Windows installer (release\v<version>\msm-installer.exe + SHA256SUMS.txt)
 pnpm dist:win
 ```
 

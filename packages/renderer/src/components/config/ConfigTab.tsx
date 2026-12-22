@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  PROPERTY_CATEGORY_LABELS,
   SERVER_PROPERTIES_MAP,
   SERVER_PROPERTIES_META,
   type ConfigFileEntry,
@@ -15,6 +14,7 @@ import {
   FileText,
   Pin,
   PinOff,
+  RotateCcw,
   Save,
   Search,
   Sliders,
@@ -24,6 +24,7 @@ import { api } from '../../api/client';
 import { formatBytes, openPathInNotepadPlusPlus } from '../../lib/format';
 import { useAppStore } from '../../stores/useAppStore';
 import { AnimatedCheckmark, useCompletedPulse } from '../ui/AnimatedCheckmark';
+import { UnsavedChangesBar } from '../ui/UnsavedChangesBar';
 
 interface ConfigTabProps {
   server: ServerProfile;
@@ -41,11 +42,34 @@ const CATEGORY_ORDER: PropertyCategory[] = [
   'advanced',
 ];
 
+const CATEGORY_SHORT_LABELS: Record<PropertyCategory, string> = {
+  gameplay: 'Gameplay',
+  network: 'Network',
+  performance: 'Performance',
+  world: 'World',
+  security: 'Security',
+  rcon: 'RCON',
+  advanced: 'Advanced',
+};
+
+function recordsEqual(a: Record<string, string>, b: Record<string, string>): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, key) || a[key] !== b[key]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function ConfigTab({ server }: ConfigTabProps) {
   const settings = useAppStore((s) => s.settings);
   const systemInfo = useAppStore((s) => s.systemInfo);
   const refreshServers = useAppStore((s) => s.refreshServers);
   const pushToast = useAppStore((s) => s.pushToast);
+  const guardNavigation = useAppStore((s) => s.guardNavigation);
 
   const [subTab, setSubTab] = useState<SubTab>('properties');
   const accent = server.ui.accentColor;
@@ -54,7 +78,9 @@ export function ConfigTab({ server }: ConfigTabProps) {
 
   // --- server.properties state ---
   const [propEntries, setPropEntries] = useState<Record<string, string>>({});
+  const [savedPropEntries, setSavedPropEntries] = useState<Record<string, string>>({});
   const [propRaw, setPropRaw] = useState('');
+  const [savedPropRaw, setSavedPropRaw] = useState('');
   const [propFullPath, setPropFullPath] = useState('');
   const [propRawMode, setPropRawMode] = useState(false);
   const [propSearch, setPropSearch] = useState('');
@@ -70,7 +96,9 @@ export function ConfigTab({ server }: ConfigTabProps) {
   const [configSearch, setConfigSearch] = useState('');
   const [selectedConfig, setSelectedConfig] = useState<ConfigFileEntry | null>(null);
   const [configRaw, setConfigRaw] = useState('');
+  const [savedConfigRaw, setSavedConfigRaw] = useState('');
   const [configParsed, setConfigParsed] = useState<unknown | null>(null);
+  const [savedConfigParsedJson, setSavedConfigParsedJson] = useState('null');
   const [configParseErr, setConfigParseErr] = useState<string | undefined>();
   const [configViewMode, setConfigViewMode] = useState<'visual' | 'raw'>('raw');
   const [savingConfig, setSavingConfig] = useState(false);
@@ -92,9 +120,17 @@ export function ConfigTab({ server }: ConfigTabProps) {
   }, [server]);
 
   useEffect(() => {
+    setSelectedConfig(null);
+    setConfigRaw('');
+    setSavedConfigRaw('');
+    setConfigParsed(null);
+    setSavedConfigParsedJson('null');
+
     void api.getProperties(server.id).then((res) => {
       setPropEntries(res.entries);
+      setSavedPropEntries(res.entries);
       setPropRaw(res.raw);
+      setSavedPropRaw(res.raw);
       setPropFullPath(res.fullPath);
     }).catch(() => {});
 
@@ -104,26 +140,34 @@ export function ConfigTab({ server }: ConfigTabProps) {
   }, [server.id]);
 
   const openConfigFile = async (entry: ConfigFileEntry) => {
-    setSelectedConfig(entry);
-    try {
-      const data = await api.readConfigFile(server.id, entry.relativePath);
-      setConfigRaw(data.raw);
-      setConfigParsed(data.parsed);
-      setConfigParseErr(data.parseError);
-      const hasComments =
-        (entry.format === 'yaml' || entry.format === 'toml') &&
-        /^\s*#/m.test(data.raw);
-      setConfigViewMode(
-        !hasComments &&
-          data.parsed &&
-          typeof data.parsed === 'object' &&
-          !Array.isArray(data.parsed)
-          ? 'visual'
-          : 'raw',
-      );
-    } catch (err) {
-      pushToast({ level: 'error', title: 'Read failed', message: (err as Error).message });
-    }
+    if (selectedConfig?.relativePath === entry.relativePath) return;
+    const proceed = async () => {
+      setSelectedConfig(entry);
+      try {
+        const data = await api.readConfigFile(server.id, entry.relativePath);
+        setConfigRaw(data.raw);
+        setSavedConfigRaw(data.raw);
+        setConfigParsed(data.parsed);
+        setSavedConfigParsedJson(JSON.stringify(data.parsed));
+        setConfigParseErr(data.parseError);
+        const hasComments =
+          (entry.format === 'yaml' || entry.format === 'toml') &&
+          /^\s*#/m.test(data.raw);
+        setConfigViewMode(
+          !hasComments &&
+            data.parsed &&
+            typeof data.parsed === 'object' &&
+            !Array.isArray(data.parsed)
+            ? 'visual'
+            : 'raw',
+        );
+      } catch (err) {
+        pushToast({ level: 'error', title: 'Read failed', message: (err as Error).message });
+      }
+    };
+    guardNavigation(() => {
+      void proceed();
+    });
   };
 
   const handleSaveProperties = async () => {
@@ -133,7 +177,9 @@ export function ConfigTab({ server }: ConfigTabProps) {
         ? await api.saveProperties(server.id, { raw: propRaw })
         : await api.saveProperties(server.id, { entries: propEntries });
       setPropEntries(res.entries);
+      setSavedPropEntries(res.entries);
       setPropRaw(res.raw);
+      setSavedPropRaw(res.raw);
       propsPulse.trigger();
       pushToast({
         level: 'success',
@@ -145,6 +191,11 @@ export function ConfigTab({ server }: ConfigTabProps) {
     } finally {
       setSavingProps(false);
     }
+  };
+
+  const handleRevertProperties = () => {
+    setPropEntries({ ...savedPropEntries });
+    setPropRaw(savedPropRaw);
   };
 
   const togglePinProperty = async (key: string) => {
@@ -173,13 +224,24 @@ export function ConfigTab({ server }: ConfigTabProps) {
           : { path: selectedConfig.relativePath, raw: configRaw },
       );
       setConfigRaw(res.raw);
+      setSavedConfigRaw(res.raw);
       setConfigParsed(res.parsed);
+      setSavedConfigParsedJson(JSON.stringify(res.parsed));
       configPulse.trigger();
       pushToast({ level: 'success', title: `Saved ${selectedConfig.relativePath}` });
     } catch (err) {
       pushToast({ level: 'error', title: 'Save failed', message: (err as Error).message });
     } finally {
       setSavingConfig(false);
+    }
+  };
+
+  const handleRevertConfigFile = () => {
+    setConfigRaw(savedConfigRaw);
+    try {
+      setConfigParsed(JSON.parse(savedConfigParsedJson));
+    } catch {
+      setConfigParsed(null);
     }
   };
 
@@ -205,6 +267,89 @@ export function ConfigTab({ server }: ConfigTabProps) {
       setSavingLaunch(false);
     }
   };
+
+  const handleRevertLaunch = () => {
+    setLaunchDraft(server.launch);
+    setJvmArgsText(server.launch.jvmArgs.join(' '));
+    setDisplayAddress(server.displayAddress || '');
+    setAutoStartOnBoot(server.autoStartOnBoot);
+    setAutoRestartOnCrash(server.autoRestartOnCrash);
+  };
+
+  const isPropsDirty = useMemo(() => {
+    return propRawMode
+      ? propRaw !== savedPropRaw
+      : !recordsEqual(propEntries, savedPropEntries);
+  }, [propRawMode, propRaw, savedPropRaw, propEntries, savedPropEntries]);
+
+  const isConfigFileDirty = useMemo(() => {
+    if (!selectedConfig) return false;
+    if (configViewMode === 'visual' && configParsed !== null) {
+      return JSON.stringify(configParsed) !== savedConfigParsedJson;
+    }
+    return configRaw !== savedConfigRaw;
+  }, [selectedConfig, configViewMode, configParsed, savedConfigParsedJson, configRaw, savedConfigRaw]);
+
+  const isLaunchDirty = useMemo(() => {
+    const draftJvm = jvmArgsText
+      .split(/\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(' ');
+    const savedJvm = server.launch.jvmArgs.join(' ');
+    return (
+      displayAddress.trim() !== (server.displayAddress || '').trim() ||
+      autoStartOnBoot !== server.autoStartOnBoot ||
+      autoRestartOnCrash !== server.autoRestartOnCrash ||
+      draftJvm !== savedJvm ||
+      launchDraft.mode !== server.launch.mode ||
+      launchDraft.javaPath !== server.launch.javaPath ||
+      (launchDraft.minRamMb ?? undefined) !== (server.launch.minRamMb ?? undefined) ||
+      (launchDraft.maxRamMb ?? undefined) !== (server.launch.maxRamMb ?? undefined) ||
+      (launchDraft.serverJar || '') !== (server.launch.serverJar || '') ||
+      Boolean(launchDraft.useJvmArgsFile) !== Boolean(server.launch.useJvmArgsFile) ||
+      (launchDraft.forgeArgsFile || '') !== (server.launch.forgeArgsFile || '') ||
+      (launchDraft.scriptPath || '') !== (server.launch.scriptPath || '') ||
+      launchDraft.gracefulStopTimeoutSec !== server.launch.gracefulStopTimeoutSec
+    );
+  }, [launchDraft, jvmArgsText, displayAddress, autoStartOnBoot, autoRestartOnCrash, server]);
+
+  const activeDirty =
+    subTab === 'properties'
+      ? isPropsDirty
+      : subTab === 'configs'
+        ? isConfigFileDirty
+        : isLaunchDirty;
+  const activeSaving =
+    subTab === 'properties'
+      ? savingProps
+      : subTab === 'configs'
+        ? savingConfig
+        : savingLaunch;
+  const activeSaved =
+    subTab === 'properties'
+      ? propsPulse.completed
+      : subTab === 'configs'
+        ? configPulse.completed
+        : launchPulse.completed;
+  const activeSaveLabel =
+    subTab === 'properties'
+      ? 'Save Properties'
+      : subTab === 'configs'
+        ? 'Save File'
+        : 'Save Launch Settings';
+  const activeOnSave =
+    subTab === 'properties'
+      ? handleSaveProperties
+      : subTab === 'configs'
+        ? handleSaveConfigFile
+        : handleSaveLaunch;
+  const activeOnRevert =
+    subTab === 'properties'
+      ? handleRevertProperties
+      : subTab === 'configs'
+        ? handleRevertConfigFile
+        : handleRevertLaunch;
 
   const handleOpenInNotepad = async (fullPath: string) => {
     const err = await openPathInNotepadPlusPlus(fullPath, settings?.notepadPlusPlusPath);
@@ -261,7 +406,7 @@ export function ConfigTab({ server }: ConfigTabProps) {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 pb-20">
       {/* Sub-navigation */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-1.5 bg-[#0f1623] border border-white/[0.07] rounded-xl p-1">
@@ -274,7 +419,10 @@ export function ConfigTab({ server }: ConfigTabProps) {
           ).map((item) => (
             <button
               key={item.id}
-              onClick={() => setSubTab(item.id)}
+              onClick={() => {
+                if (item.id === subTab) return;
+                guardNavigation(() => setSubTab(item.id));
+              }}
               className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors ${
                 subTab === item.id
                   ? 'bg-white/10 text-white'
@@ -290,7 +438,7 @@ export function ConfigTab({ server }: ConfigTabProps) {
         {subTab === 'properties' && (
           <div className="flex items-center gap-2">
             <button
-              onClick={() => setPropRawMode((v) => !v)}
+              onClick={() => guardNavigation(() => setPropRawMode((v) => !v))}
               className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.05] hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1.5"
             >
               <Code2 className="w-3.5 h-3.5" />
@@ -303,6 +451,16 @@ export function ConfigTab({ server }: ConfigTabProps) {
               >
                 <FileText className="w-3.5 h-3.5" />
                 Open in Notepad++
+              </button>
+            )}
+            {isPropsDirty && (
+              <button
+                disabled={savingProps}
+                onClick={handleRevertProperties}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-600/55 hover:bg-slate-500/75 border border-white/10 text-slate-100 flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Revert
               </button>
             )}
             <button
@@ -370,7 +528,7 @@ export function ConfigTab({ server }: ConfigTabProps) {
                         : 'bg-[#0f1623] border-white/[0.06] text-slate-400 hover:text-white'
                     }`}
                   >
-                    {PROPERTY_CATEGORY_LABELS[cat].split(' ')[0]}
+                    {CATEGORY_SHORT_LABELS[cat]}
                   </button>
                 ))}
               </div>
@@ -560,7 +718,9 @@ export function ConfigTab({ server }: ConfigTabProps) {
                     ) && (
                       <button
                         onClick={() =>
-                          setConfigViewMode((m) => (m === 'visual' ? 'raw' : 'visual'))
+                          guardNavigation(() =>
+                            setConfigViewMode((m) => (m === 'visual' ? 'raw' : 'visual')),
+                          )
                         }
                         className="px-2.5 py-1.5 rounded-lg text-xs bg-white/[0.05] hover:bg-white/10 border border-white/10 text-slate-200"
                       >
@@ -873,6 +1033,16 @@ export function ConfigTab({ server }: ConfigTabProps) {
           </div>
         </div>
       )}
+
+      <UnsavedChangesBar
+        dirty={activeDirty}
+        saving={activeSaving}
+        saved={activeSaved}
+        accentColor={accent}
+        saveLabel={activeSaveLabel}
+        onSave={activeOnSave}
+        onRevert={activeOnRevert}
+      />
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ACCENT_PRESETS,
   createDefaultAppearance,
@@ -37,6 +37,7 @@ import { formatBytes, hexToRgba } from '../../lib/format';
 import { useAppStore } from '../../stores/useAppStore';
 import type { UpdateStatusPayload } from '../../types/desktop';
 import { AnimatedCheckmark, useCompletedPulse } from '../ui/AnimatedCheckmark';
+import { UnsavedChangesBar } from '../ui/UnsavedChangesBar';
 import { RemoteSettingsPanel } from './RemoteSettingsPanel';
 
 type SettingsCategory =
@@ -77,6 +78,7 @@ export function AppSettingsView() {
 
   const [activeCat, setActiveCat] = useState<SettingsCategory>('appearance');
   const [draft, setDraft] = useState<AppSettings | null>(settings);
+  const [savedSnapshot, setSavedSnapshot] = useState<AppSettings | null>(settings);
   const [clientSecretInput, setClientSecretInput] = useState('');
   const [cfTokenInput, setCfTokenInput] = useState('');
   const [saving, setSaving] = useState(false);
@@ -96,8 +98,17 @@ export function AppSettingsView() {
   }, []);
 
   useEffect(() => {
-    if (settings) setDraft(settings);
-  }, [settings]);
+    if (settings && !savedSnapshot) {
+      setDraft(settings);
+      setSavedSnapshot(settings);
+    }
+  }, [settings, savedSnapshot]);
+
+  const isDirty = useMemo(() => {
+    if (!draft || !savedSnapshot) return false;
+    if (clientSecretInput.trim() !== '' || cfTokenInput.trim() !== '') return true;
+    return JSON.stringify(draft) !== JSON.stringify(savedSnapshot);
+  }, [draft, savedSnapshot, clientSecretInput, cfTokenInput]);
 
   useEffect(() => {
     if (settings?.cloud.provider === 'gdrive-api' && settings.cloud.gdriveApi.connected) {
@@ -128,10 +139,18 @@ export function AppSettingsView() {
     applyAppearanceLocal(next);
   };
 
+  const handleRevert = () => {
+    if (!savedSnapshot) return;
+    setDraft(savedSnapshot);
+    setClientSecretInput('');
+    setCfTokenInput('');
+    applyAppearanceLocal(savedSnapshot.appearance);
+  };
+
   const handleSave = async () => {
     setSaving(true);
     try {
-      await api.updateSettings({
+      const updated = await api.updateSettings({
         ...draft,
         ...(clientSecretInput.trim() ? { gdriveClientSecret: clientSecretInput.trim() } : {}),
         ...(cfTokenInput.trim() ? { cloudflareTunnelToken: cfTokenInput.trim() } : {}),
@@ -141,7 +160,12 @@ export function AppSettingsView() {
       if (window.msmDesktop) {
         await window.msmDesktop.setMinimizeToTray(draft.minimizeToTray);
         await window.msmDesktop.setLaunchOnLogin(draft.launchOnWindowsLogin);
+        if (typeof draft.includePrereleases === 'boolean') {
+          await window.msmDesktop.setIncludePrereleases(draft.includePrereleases);
+        }
       }
+      setDraft(updated);
+      setSavedSnapshot(updated);
       await refreshSettings();
       savePulse.trigger();
       pushToast({ level: 'success', title: 'App Settings Saved' });
@@ -184,11 +208,13 @@ export function AppSettingsView() {
 
   const handleConnectGdrive = async () => {
     try {
-      await api.updateSettings({
+      const updated = await api.updateSettings({
         cloud: draft.cloud,
         ...(clientSecretInput.trim() ? { gdriveClientSecret: clientSecretInput.trim() } : {}),
       });
       setClientSecretInput('');
+      setSavedSnapshot((prev) => (prev ? { ...prev, cloud: updated.cloud } : updated));
+      setDraft((prev) => (prev ? { ...prev, cloud: updated.cloud } : updated));
       const { authUrl } = await api.beginGdriveAuth();
       if (window.msmDesktop) {
         await window.msmDesktop.openExternal(authUrl);
@@ -206,8 +232,12 @@ export function AppSettingsView() {
   };
 
   const handleDisconnectGdrive = async () => {
-    await api.disconnectGdrive();
+    const res = await api.disconnectGdrive();
     setQuota(null);
+    if (res.settings) {
+      setSavedSnapshot((prev) => (prev ? { ...prev, cloud: res.settings.cloud } : res.settings));
+      setDraft((prev) => (prev ? { ...prev, cloud: res.settings.cloud } : res.settings));
+    }
     await refreshSettings();
     pushToast({ level: 'info', title: 'Google Drive Disconnected' });
   };
@@ -270,7 +300,7 @@ export function AppSettingsView() {
         })}
 
         <div className="mt-auto pt-4 px-2 border-t border-white/[0.06] text-[10px] text-slate-500 space-y-0.5">
-          <div className="font-semibold text-slate-400">Minecraft Server Manager v1.1.0</div>
+          <div className="font-semibold text-slate-400">Minecraft Server Manager v0.1.0</div>
           <div>Licensed under MIT License</div>
         </div>
       </aside>
@@ -287,32 +317,44 @@ export function AppSettingsView() {
               {CATEGORIES.find((c) => c.id === activeCat)?.subtitle}
             </p>
           </div>
-          <button
-            disabled={saving}
-            onClick={() => void handleSave()}
-            className="px-5 py-2 rounded-xl text-xs font-semibold text-slate-950 flex items-center gap-2 transition-all hover:brightness-110"
-            style={{
-              backgroundColor: globalAccent,
-              boxShadow: `0 0 22px ${hexToRgba(globalAccent, 0.28)}`,
-            }}
-          >
-            {savePulse.completed ? (
-              <>
-                <AnimatedCheckmark size={15} color="#020617" />
-                Saved!
-              </>
-            ) : (
-              <>
-                <Save className="w-4 h-4" />
-                {saving ? 'Saving...' : 'Save Settings'}
-              </>
+          <div className="flex items-center gap-2">
+            {isDirty && (
+              <button
+                disabled={saving}
+                onClick={handleRevert}
+                className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-600/55 hover:bg-slate-500/75 border border-white/10 text-slate-100 flex items-center gap-1.5 transition-colors disabled:opacity-50"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Revert
+              </button>
             )}
-          </button>
+            <button
+              disabled={saving}
+              onClick={() => void handleSave()}
+              className="px-5 py-2 rounded-xl text-xs font-semibold text-slate-950 flex items-center gap-2 transition-all hover:brightness-110"
+              style={{
+                backgroundColor: globalAccent,
+                boxShadow: `0 0 22px ${hexToRgba(globalAccent, 0.28)}`,
+              }}
+            >
+              {savePulse.completed ? (
+                <>
+                  <AnimatedCheckmark size={15} color="#020617" />
+                  Saved!
+                </>
+              ) : (
+                <>
+                  <Save className="w-4 h-4" />
+                  {saving ? 'Saving...' : 'Save Settings'}
+                </>
+              )}
+            </button>
+          </div>
         </div>
 
         {/* Category Content */}
         <div className="flex-1 overflow-y-auto p-8">
-          <div className="max-w-3xl space-y-6 pb-10">
+          <div className="max-w-3xl space-y-6 pb-24">
             {/* 1. APPEARANCE & THEME */}
             {activeCat === 'appearance' && (
               <>
@@ -1288,7 +1330,7 @@ export function AppSettingsView() {
                       <h3 className="text-sm font-bold text-white flex items-center gap-2">
                         Application Updates
                         <span className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-white/[0.07] text-slate-200">
-                          v{updateStatus?.currentVersion || '1.1.0'}
+                          v{updateStatus?.currentVersion || '0.1.0'}
                         </span>
                       </h3>
                       <p className="text-xs text-slate-400 mt-0.5">
@@ -1336,6 +1378,17 @@ export function AppSettingsView() {
                   </div>
 
                   <div className="flex justify-between items-center">
+                    <span className="text-slate-400">Update Channel</span>
+                    <span className="text-slate-200 font-medium">
+                      {(draft.includePrereleases ??
+                        updateStatus?.includePrereleases ??
+                        (updateStatus?.currentVersion || '0.1.0').startsWith('0.'))
+                        ? 'Pre-releases & Stable'
+                        : 'Stable releases only'}
+                    </span>
+                  </div>
+
+                  <div className="flex justify-between items-center">
                     <span className="text-slate-400">Status</span>
                     <span className="font-semibold text-slate-100 capitalize">
                       {!window.msmDesktop
@@ -1343,7 +1396,7 @@ export function AppSettingsView() {
                         : updateStatus?.state === 'up-to-date'
                           ? 'Up to date'
                           : updateStatus?.state === 'available'
-                            ? `Update available (v${updateStatus.latestVersion})`
+                            ? `Update available (v${updateStatus.latestVersion}${updateStatus.isPrerelease ? ' pre-release' : ''})`
                             : updateStatus?.state === 'downloading'
                               ? `Downloading (${updateStatus.downloadPercent ?? 0}%)`
                               : updateStatus?.state || 'Idle'}
@@ -1384,6 +1437,29 @@ export function AppSettingsView() {
                   )}
                 </div>
 
+                <label className="flex items-center justify-between gap-4 bg-[#090d16]/60 border border-white/[0.06] rounded-xl p-3.5 cursor-pointer">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-100">
+                      Include Pre-release Updates
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Enabled automatically while on 0.x.y early builds so pre-releases appear in the top update banner. Disable once on v1.0.0+ for stable releases only.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={
+                      draft.includePrereleases ??
+                      updateStatus?.includePrereleases ??
+                      (updateStatus?.currentVersion || '0.1.0').startsWith('0.')
+                    }
+                    onChange={(e) =>
+                      setDraft({ ...draft, includePrereleases: e.target.checked })
+                    }
+                    className="w-4 h-4 accent-emerald-500"
+                  />
+                </label>
+
                 <div className="flex items-center gap-2 text-[11px] text-slate-500">
                   <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   <span>
@@ -1395,6 +1471,16 @@ export function AppSettingsView() {
           </div>
         </div>
       </div>
+
+      <UnsavedChangesBar
+        dirty={isDirty}
+        saving={saving}
+        saved={savePulse.completed}
+        accentColor={globalAccent}
+        saveLabel="Save Settings"
+        onSave={handleSave}
+        onRevert={handleRevert}
+      />
     </div>
   );
 }

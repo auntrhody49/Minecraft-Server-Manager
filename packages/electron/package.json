@@ -1,6 +1,6 @@
 {
   "name": "@msm/electron",
-  "version": "1.1.0",
+  "version": "0.1.0",
   "license": "MIT",
   "private": true,
   "description": "Minecraft Server Manager desktop application for Windows",

@@ -9,6 +9,7 @@ import {
   FolderOpen,
   FolderPlus,
   RefreshCw,
+  RotateCcw,
   Save,
   Trash2,
   X,
@@ -20,6 +21,8 @@ import {
   openPathInNotepadPlusPlus,
 } from '../../lib/format';
 import { useAppStore } from '../../stores/useAppStore';
+import { AnimatedCheckmark, useCompletedPulse } from '../ui/AnimatedCheckmark';
+import { UnsavedChangesBar } from '../ui/UnsavedChangesBar';
 
 interface FileBrowserTabProps {
   server: ServerProfile;
@@ -28,6 +31,7 @@ interface FileBrowserTabProps {
 export function FileBrowserTab({ server }: FileBrowserTabProps) {
   const settings = useAppStore((s) => s.settings);
   const pushToast = useAppStore((s) => s.pushToast);
+  const guardNavigation = useAppStore((s) => s.guardNavigation);
 
   const [currentPath, setCurrentPath] = useState('');
   const [entries, setEntries] = useState<FileEntry[]>([]);
@@ -38,8 +42,10 @@ export function FileBrowserTab({ server }: FileBrowserTabProps) {
     relativePath: string;
     fullPath: string;
     content: string;
+    originalContent: string;
   } | null>(null);
   const [savingFile, setSavingFile] = useState(false);
+  const fileSavePulse = useCompletedPulse(1600);
 
   const accent = server.ui.accentColor;
 
@@ -78,6 +84,7 @@ export function FileBrowserTab({ server }: FileBrowserTabProps) {
         relativePath: entry.relativePath,
         fullPath: res.fullPath,
         content: res.content,
+        originalContent: res.content,
       });
     } catch (err) {
       pushToast({ level: 'warning', title: 'Cannot open in-app', message: (err as Error).message });
@@ -89,15 +96,28 @@ export function FileBrowserTab({ server }: FileBrowserTabProps) {
     setSavingFile(true);
     try {
       await api.saveFileContent(server.id, editingFile.relativePath, editingFile.content);
+      setEditingFile((prev) =>
+        prev ? { ...prev, originalContent: prev.content } : null,
+      );
+      fileSavePulse.trigger();
       pushToast({ level: 'success', title: `Saved ${editingFile.relativePath}` });
-      setEditingFile(null);
-      await loadDir(currentPath);
+      void loadDir(currentPath);
     } catch (err) {
       pushToast({ level: 'error', title: 'Save failed', message: (err as Error).message });
     } finally {
       setSavingFile(false);
     }
   };
+
+  const handleRevertEdit = () => {
+    setEditingFile((prev) =>
+      prev ? { ...prev, content: prev.originalContent } : null,
+    );
+  };
+
+  const isEditingDirty = Boolean(
+    editingFile && editingFile.content !== editingFile.originalContent,
+  );
 
   const handleNewFolder = async () => {
     const name = window.prompt('New folder name:');
@@ -307,7 +327,14 @@ export function FileBrowserTab({ server }: FileBrowserTabProps) {
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-[#0f1623] border border-white/10 rounded-2xl w-full max-w-4xl h-[82vh] flex flex-col overflow-hidden shadow-2xl">
             <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between gap-3">
-              <div className="font-mono text-xs text-white truncate">{editingFile.relativePath}</div>
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="font-mono text-xs text-white truncate">{editingFile.relativePath}</div>
+                {isEditingDirty && (
+                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 shrink-0">
+                    Unsaved
+                  </span>
+                )}
+              </div>
               <div className="flex items-center gap-2">
                 {!server.remote && (
                   <button
@@ -318,17 +345,36 @@ export function FileBrowserTab({ server }: FileBrowserTabProps) {
                     Open in Notepad++
                   </button>
                 )}
+                {isEditingDirty && (
+                  <button
+                    disabled={savingFile}
+                    onClick={handleRevertEdit}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-600/55 hover:bg-slate-500/75 border border-white/10 text-slate-100 flex items-center gap-1.5"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Revert
+                  </button>
+                )}
                 <button
                   disabled={savingFile}
                   onClick={() => void handleSaveEdit()}
                   className="px-3.5 py-1.5 rounded-lg text-xs font-semibold text-slate-950 flex items-center gap-1.5"
                   style={{ backgroundColor: accent }}
                 >
-                  <Save className="w-3.5 h-3.5" />
-                  {savingFile ? 'Saving...' : 'Save'}
+                  {fileSavePulse.completed ? (
+                    <>
+                      <AnimatedCheckmark size={14} color="#020617" />
+                      Saved!
+                    </>
+                  ) : (
+                    <>
+                      <Save className="w-3.5 h-3.5" />
+                      {savingFile ? 'Saving...' : 'Save'}
+                    </>
+                  )}
                 </button>
                 <button
-                  onClick={() => setEditingFile(null)}
+                  onClick={() => guardNavigation(() => setEditingFile(null))}
                   className="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white"
                 >
                   <X className="w-4 h-4" />
@@ -339,9 +385,21 @@ export function FileBrowserTab({ server }: FileBrowserTabProps) {
               value={editingFile.content}
               onChange={(e) => setEditingFile({ ...editingFile, content: e.target.value })}
               spellCheck={false}
-              className="flex-1 w-full bg-[#070a11] p-4 font-mono text-xs text-slate-200 focus:outline-none resize-none"
+              className="flex-1 w-full bg-[#070a11] p-4 pb-20 font-mono text-xs text-slate-200 focus:outline-none resize-none"
             />
           </div>
+
+          <UnsavedChangesBar
+            dirty={isEditingDirty}
+            saving={savingFile}
+            saved={fileSavePulse.completed}
+            accentColor={accent}
+            saveLabel="Save File"
+            fullViewport
+            zIndexClass="z-[60]"
+            onSave={handleSaveEdit}
+            onRevert={handleRevertEdit}
+          />
         </div>
       )}
     </div>

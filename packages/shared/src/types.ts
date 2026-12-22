@@ -193,11 +193,21 @@ export interface QuickCommand {
 
 export type BannerHeightPreset = 'compact' | 'medium' | 'tall';
 
+export type ServerIconShape = 'rounded' | 'circle' | 'square';
+export type ServerIconFit = 'cover' | 'contain';
+export type ServerIconBackdrop = 'dark' | 'transparent' | 'accent';
+
 export interface ServerUiConfig {
   accentColor: string;
   iconType: 'preset' | 'image';
   iconPreset: string;
   iconImage?: string;
+  iconShape?: ServerIconShape;
+  iconFit?: ServerIconFit;
+  iconZoom?: number;
+  iconPositionX?: number;
+  iconPositionY?: number;
+  iconBackdrop?: ServerIconBackdrop;
   bannerType: 'gradient' | 'image';
   bannerGradient: string;
   bannerImage?: string;
@@ -217,6 +227,8 @@ export interface ServerUiConfig {
 
 export interface ServerBackupSettings {
   customDir?: string;
+  /** Stable subfolder slug locked on first use so renaming server display name never splits backup folders. */
+  folderSlug?: string;
   defaultProfile: BackupProfile;
   retentionCount: number;
   excludePatterns: string[];
@@ -328,6 +340,16 @@ export interface ModOrPluginItem {
   authors?: string[];
 }
 
+export interface ModsPluginsSummary {
+  primaryKind: 'mods' | 'plugins' | 'none';
+  secondaryKind: 'mods' | 'plugins' | null;
+  modsDirExists: boolean;
+  pluginsDirExists: boolean;
+  modsCount: number;
+  pluginsCount: number;
+  hasInactiveOppositeFolder: boolean;
+}
+
 export interface FileEntry {
   name: string;
   relativePath: string;
@@ -383,6 +405,8 @@ export interface BackupRecord {
   id: string;
   serverId: string;
   serverName: string;
+  /** Stable folder slug used for local subfolder & cloud subfolder consistency across renames. */
+  folderSlug?: string;
   profile: BackupProfile;
   fileName: string;
   localPath: string;
@@ -395,12 +419,25 @@ export interface BackupRecord {
   note?: string;
   trigger: 'manual' | 'scheduled' | 'pre-restore';
   cloudSync: BackupCloudSyncInfo;
+  /** Non-critical transient files (e.g. locked log files) skipped during archiving. */
+  skippedFiles?: string[];
+  /** Non-fatal warnings recorded during backup capture (e.g. flush timeout fallback). */
+  warnings?: string[];
 }
 
 export interface BackupProgressEvent {
   jobId: string;
   serverId: string;
-  phase: 'preparing' | 'flushing-world' | 'archiving' | 'verifying' | 'uploading' | 'restoring' | 'done' | 'error';
+  phase:
+    | 'preparing'
+    | 'flushing-world'
+    | 'archiving'
+    | 'verifying'
+    | 'uploading'
+    | 'downloading'
+    | 'restoring'
+    | 'done'
+    | 'error';
   percent: number;
   bytesProcessed: number;
   totalBytes?: number;
@@ -409,11 +446,29 @@ export interface BackupProgressEvent {
   error?: string;
 }
 
+export type ScheduleTriggerType = 'cron' | 'on-server-stop';
+
+export interface OnStopBackupConditions {
+  /** Skip backup when the stop is part of a restart (default: true). */
+  skipOnRestart?: boolean;
+  /** Skip backup if the server crashed unexpectedly (default: false). */
+  skipOnCrash?: boolean;
+  /** Only backup if the server ran for at least this many minutes. */
+  minUptimeMinutes?: number;
+  /** Only backup if the server ran for less than this many minutes. */
+  maxUptimeMinutes?: number;
+  /** Skip backup if no players connected during the session. */
+  onlyIfPlayersJoined?: boolean;
+  /** Minimum cooldown minutes between consecutive successful backups for this task. */
+  cooldownMinutes?: number;
+}
+
 export interface ScheduleTask {
   id: string;
   serverId: string;
   name: string;
   enabled: boolean;
+  trigger?: ScheduleTriggerType;
   cron: string;
   action: 'restart' | 'start' | 'stop' | 'command' | 'backup';
   payload: {
@@ -422,6 +477,7 @@ export interface ScheduleTask {
     backupProfile?: BackupProfile;
     uploadToCloud?: boolean;
     onlyIfRunning?: boolean;
+    onStop?: OnStopBackupConditions;
   };
   lastRunAt?: string;
   lastStatus?: 'ok' | 'error' | 'skipped';
@@ -517,6 +573,8 @@ export interface AppSettings {
   defaultDisplayHost: string;
   minimizeToTray: boolean;
   launchOnWindowsLogin: boolean;
+  /** When unset, automatically follows pre-releases while running 0.x.y and stable-only on 1.0.0+. */
+  includePrereleases?: boolean;
   cloud: CloudConfig;
   appearance: AppCustomizationConfig;
   remoteSharing: RemoteSharingConfig;

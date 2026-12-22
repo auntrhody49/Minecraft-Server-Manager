@@ -195,7 +195,7 @@ export class WsHub {
     this.clients.add(client);
     this.send(client.ws, {
       type: 'hello',
-      daemonVersion: '1.1.0',
+      daemonVersion: '0.1.0',
       pid: process.pid,
       startedAt: this.startedAt,
       mode: this.daemonMode,

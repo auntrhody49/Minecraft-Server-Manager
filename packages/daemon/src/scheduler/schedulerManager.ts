@@ -2,11 +2,81 @@ import { Cron } from 'croner';
 import type { ScheduleTask } from '@msm/shared';
 import type { BackupManager } from '../backups/backupManager.js';
 import type { DataStore } from '../config/store.js';
-import type { ProcessManager } from '../servers/processManager.js';
+import type { ProcessManager, ServerStopEvent } from '../servers/processManager.js';
 import type { WsHub } from '../ws/hub.js';
+
+/**
+ * Pure evaluator for event-triggered `on-server-stop` backup conditions.
+ */
+export function evaluateOnStopConditions(
+  task: ScheduleTask,
+  event: ServerStopEvent,
+  nowMs = Date.now(),
+): { shouldRun: boolean; skipReason?: string } {
+  const cond = task.payload.onStop ?? {};
+  const skipOnRestart = cond.skipOnRestart ?? true;
+
+  if (skipOnRestart && event.isRestart) {
+    return { shouldRun: false, skipReason: 'Skipped (server restart)' };
+  }
+
+  if (cond.skipOnCrash && event.isCrash) {
+    return { shouldRun: false, skipReason: 'Skipped (server crashed)' };
+  }
+
+  const uptimeMin = event.uptimeSec / 60;
+  if (
+    typeof cond.minUptimeMinutes === 'number' &&
+    cond.minUptimeMinutes > 0 &&
+    uptimeMin < cond.minUptimeMinutes
+  ) {
+    return {
+      shouldRun: false,
+      skipReason: `Skipped (uptime ${uptimeMin.toFixed(1)}m < ${cond.minUptimeMinutes}m minimum)`,
+    };
+  }
+
+  if (
+    typeof cond.maxUptimeMinutes === 'number' &&
+    cond.maxUptimeMinutes > 0 &&
+    uptimeMin >= cond.maxUptimeMinutes
+  ) {
+    return {
+      shouldRun: false,
+      skipReason: `Skipped (uptime ${uptimeMin.toFixed(1)}m >= ${cond.maxUptimeMinutes}m limit)`,
+    };
+  }
+
+  if (cond.onlyIfPlayersJoined && !event.hadPlayers) {
+    return { shouldRun: false, skipReason: 'Skipped (no players joined during session)' };
+  }
+
+  if (
+    typeof cond.cooldownMinutes === 'number' &&
+    cond.cooldownMinutes > 0 &&
+    task.lastRunAt &&
+    task.lastStatus === 'ok'
+  ) {
+    const lastMs = new Date(task.lastRunAt).getTime();
+    if (!Number.isNaN(lastMs)) {
+      const elapsedMin = (nowMs - lastMs) / 60000;
+      if (elapsedMin >= 0 && elapsedMin < cond.cooldownMinutes) {
+        const remaining = Math.max(1, Math.ceil(cond.cooldownMinutes - elapsedMin));
+        return {
+          shouldRun: false,
+          skipReason: `Skipped (cooldown active — ${remaining}m remaining)`,
+        };
+      }
+    }
+  }
+
+  return { shouldRun: true };
+}
 
 export class SchedulerManager {
   private readonly jobs = new Map<string, Cron>();
+  private unsubscribeStop: (() => void) | null = null;
+  private active = false;
 
   constructor(
     private readonly store: DataStore,
@@ -16,10 +86,25 @@ export class SchedulerManager {
   ) {}
 
   startAll(): void {
+    this.active = true;
+    if (!this.unsubscribeStop) {
+      this.unsubscribeStop = this.processManager.onServerStopped((event) =>
+        this.handleServerStopped(event),
+      );
+    }
     this.reloadAll();
   }
 
   stopAll(): void {
+    this.active = false;
+    if (this.unsubscribeStop) {
+      this.unsubscribeStop();
+      this.unsubscribeStop = null;
+    }
+    this.clearCronJobs();
+  }
+
+  private clearCronJobs(): void {
     for (const job of this.jobs.values()) {
       job.stop();
     }
@@ -27,15 +112,16 @@ export class SchedulerManager {
   }
 
   reloadAll(): void {
-    this.stopAll();
+    this.clearCronJobs();
     for (const task of this.store.getSchedules()) {
-      if (task.enabled) {
+      if (task.enabled && (task.trigger ?? 'cron') === 'cron') {
         this.registerTask(task);
       }
     }
   }
 
   private registerTask(task: ScheduleTask): void {
+    if (!task.cron?.trim()) return;
     try {
       const job = new Cron(task.cron, { protect: true }, () => {
         void this.executeTask(task.id);
@@ -64,15 +150,53 @@ export class SchedulerManager {
 
   getTasksWithNextRun(serverId?: string): ScheduleTask[] {
     return this.store.getSchedules(serverId).map((t) => {
+      if ((t.trigger ?? 'cron') === 'on-server-stop') {
+        return { ...t, trigger: 'on-server-stop', nextRunAt: undefined };
+      }
       const job = this.jobs.get(t.id);
       return {
         ...t,
+        trigger: 'cron',
         nextRunAt: t.enabled && job ? job.nextRun()?.toISOString() : undefined,
       };
     });
   }
 
-  async executeTask(taskId: string): Promise<void> {
+  /**
+   * Handles enabled `on-server-stop` backup tasks for a server that just exited.
+   */
+  async handleServerStopped(event: ServerStopEvent): Promise<void> {
+    if (!this.active) return;
+    const tasks = this.store
+      .getSchedules(event.serverId)
+      .filter((t) => t.enabled && t.trigger === 'on-server-stop');
+
+    for (const task of tasks) {
+      const decision = evaluateOnStopConditions(task, event);
+      if (!decision.shouldRun) {
+        task.lastRunAt = new Date().toISOString();
+        task.lastStatus = 'skipped';
+        task.lastError = decision.skipReason;
+        this.store.upsertSchedule(task);
+        this.wsHub.broadcast({ type: 'schedule:updated', serverId: event.serverId });
+        continue;
+      }
+
+      const uptimeLabel =
+        event.uptimeSec >= 60
+          ? `${Math.round(event.uptimeSec / 60)}m`
+          : `${event.uptimeSec}s`;
+      await this.executeTask(task.id, {
+        bypassOnlyIfRunning: true,
+        noteOverride: `On-stop backup (${task.name} • uptime ${uptimeLabel})`,
+      });
+    }
+  }
+
+  async executeTask(
+    taskId: string,
+    opts?: { bypassOnlyIfRunning?: boolean; noteOverride?: string },
+  ): Promise<void> {
     const task = this.store.getSchedule(taskId);
     if (!task) return;
     const server = this.store.getServer(task.serverId);
@@ -81,7 +205,7 @@ export class SchedulerManager {
     const status = this.processManager.getStatus(server.id);
 
     try {
-      if (task.payload.onlyIfRunning && status !== 'running') {
+      if (!opts?.bypassOnlyIfRunning && task.payload.onlyIfRunning && status !== 'running') {
         task.lastRunAt = new Date().toISOString();
         task.lastStatus = 'skipped';
         task.lastError = 'Server was not running';
@@ -121,7 +245,7 @@ export class SchedulerManager {
           await this.backupManager.createBackup(server.id, {
             profile: task.payload.backupProfile ?? server.backupSettings.defaultProfile,
             trigger: 'scheduled',
-            note: `Scheduled task: ${task.name}`,
+            note: opts?.noteOverride ?? `Scheduled task: ${task.name}`,
             uploadToCloud: task.payload.uploadToCloud,
           });
           break;
@@ -137,7 +261,10 @@ export class SchedulerManager {
     }
 
     const job = this.jobs.get(task.id);
-    task.nextRunAt = task.enabled && job ? job.nextRun()?.toISOString() : undefined;
+    task.nextRunAt =
+      task.enabled && (task.trigger ?? 'cron') === 'cron' && job
+        ? job.nextRun()?.toISOString()
+        : undefined;
     this.store.upsertSchedule(task);
     this.wsHub.broadcast({ type: 'schedule:updated', serverId: server.id });
   }

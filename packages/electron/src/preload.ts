@@ -12,7 +12,9 @@ export interface UpdateStatusPayload {
     | 'error';
   repo: string;
   currentVersion: string;
+  includePrereleases?: boolean;
   latestVersion?: string;
+  isPrerelease?: boolean;
   releaseUrl?: string;
   releaseNotes?: string;
   publishedAt?: string;
@@ -41,6 +43,7 @@ export interface DesktopBridge {
   getUpdateStatus: () => Promise<UpdateStatusPayload>;
   checkForUpdates: () => Promise<UpdateStatusPayload>;
   downloadAndInstallUpdate: () => Promise<{ ok: boolean; error?: string }>;
+  setIncludePrereleases: (enabled: boolean) => Promise<UpdateStatusPayload | undefined>;
   onUpdateStatus: (callback: (status: UpdateStatusPayload) => void) => () => void;
 }
 
@@ -60,6 +63,7 @@ const api: DesktopBridge = {
   getUpdateStatus: () => ipcRenderer.invoke('msm:update-get-status'),
   checkForUpdates: () => ipcRenderer.invoke('msm:update-check'),
   downloadAndInstallUpdate: () => ipcRenderer.invoke('msm:update-install'),
+  setIncludePrereleases: (enabled) => ipcRenderer.invoke('msm:update-set-prereleases', enabled),
   onUpdateStatus: (callback) => {
     const listener = (_event: Electron.IpcRendererEvent, status: UpdateStatusPayload) => {
       callback(status);

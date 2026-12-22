@@ -281,7 +281,7 @@ export class GoogleDriveService {
     const token = await this.getValidAccessToken();
     const rootName = settings.cloud.gdriveApi.folderName.trim() || 'MinecraftServerManager';
     const rootFolderId = await this.ensureDriveFolder(token, rootName);
-    const serverFolderName = sanitizeSegment(backup.serverName);
+    const serverFolderName = sanitizeSegment(backup.folderSlug || backup.serverName);
     const serverFolderId = await this.ensureDriveFolder(token, serverFolderName, rootFolderId);
 
     const stat = fs.statSync(backup.localPath);
@@ -425,9 +425,14 @@ export class GoogleDriveService {
 
   /**
    * Downloads a backup archive from Google Drive API to a local destination path
-   * atomically via `.tmp` -> rename.
+   * atomically via `.tmp` -> rename, reporting live download progress.
    */
-  async downloadFromGdriveApi(remoteFileId: string, destPath: string): Promise<void> {
+  async downloadFromGdriveApi(
+    remoteFileId: string,
+    destPath: string,
+    expectedBytes = 0,
+    onProgress?: (p: CloudUploadProgress) => void,
+  ): Promise<void> {
     const token = await this.getValidAccessToken();
     const res = await fetch(
       `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(remoteFileId)}?alt=media`,
@@ -437,16 +442,39 @@ export class GoogleDriveService {
       throw new Error(`Failed to download backup from Google Drive (${res.status}).`);
     }
 
+    const headerLen = parseInt(res.headers.get('content-length') || '0', 10) || 0;
+    const totalBytes = headerLen || expectedBytes;
+
     fs.mkdirSync(path.dirname(destPath), { recursive: true });
     const tmpPath = `${destPath}.download.tmp`;
     const writer = fs.createWriteStream(tmpPath);
     const reader = res.body.getReader();
+    let downloaded = 0;
+    let lastEmit = 0;
 
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (value) writer.write(Buffer.from(value));
+        if (value) {
+          const buf = Buffer.from(value);
+          if (!writer.write(buf)) {
+            await new Promise<void>((resolve) => writer.once('drain', resolve));
+          }
+          downloaded += buf.length;
+          const now = Date.now();
+          if (onProgress && (now - lastEmit >= 200 || (totalBytes > 0 && downloaded >= totalBytes))) {
+            lastEmit = now;
+            onProgress({
+              bytesUploaded: downloaded,
+              totalBytes: totalBytes || downloaded,
+              percent:
+                totalBytes > 0
+                  ? Math.min(100, Math.round((downloaded / totalBytes) * 100))
+                  : 50,
+            });
+          }
+        }
       }
       await new Promise<void>((resolve, reject) => {
         writer.end(() => resolve());
@@ -465,6 +493,119 @@ export class GoogleDriveService {
   }
 
   /**
+   * Restores a backup archive from any configured cloud provider (`gdrive-api`,
+   * `gdrive-folder`, or `rclone`) to a local file atomically.
+   */
+  async downloadBackup(
+    backup: BackupRecord,
+    destPath: string,
+    onProgress?: (p: CloudUploadProgress) => void,
+  ): Promise<void> {
+    const provider = backup.cloudSync.provider ?? this.store.getSettings().cloud.provider;
+    if (!provider || provider === 'none') {
+      throw new Error('No cloud backup provider is associated with this backup.');
+    }
+
+    if (provider === 'gdrive-api') {
+      if (!backup.cloudSync.remoteId) {
+        throw new Error('Missing Google Drive file ID for this cloud backup.');
+      }
+      await this.downloadFromGdriveApi(
+        backup.cloudSync.remoteId,
+        destPath,
+        backup.sizeBytes,
+        onProgress,
+      );
+      return;
+    }
+
+    if (provider === 'gdrive-folder') {
+      const srcPath = backup.cloudSync.remotePath;
+      if (!srcPath || !fs.existsSync(srcPath)) {
+        throw new Error(`Mirrored backup not found in Google Drive folder: ${srcPath || '(unknown)'}`);
+      }
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      const tmpPath = `${destPath}.download.tmp`;
+      const totalBytes = fs.statSync(srcPath).size;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let copied = 0;
+          const rs = fs.createReadStream(srcPath);
+          const ws = fs.createWriteStream(tmpPath);
+          rs.on('data', (chunk) => {
+            copied += chunk.length;
+            onProgress?.({
+              bytesUploaded: copied,
+              totalBytes,
+              percent: Math.min(100, Math.round((copied / Math.max(1, totalBytes)) * 100)),
+            });
+          });
+          rs.on('error', reject);
+          ws.on('error', reject);
+          ws.on('finish', resolve);
+          rs.pipe(ws);
+        });
+        fs.renameSync(tmpPath, destPath);
+      } catch (err) {
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+      return;
+    }
+
+    if (provider === 'rclone') {
+      const settings = this.store.getSettings();
+      const binary = settings.cloud.rclone.binaryPath.trim() || 'rclone';
+      const remotePath = backup.cloudSync.remotePath;
+      if (!remotePath) {
+        throw new Error('Missing rclone remote path for this backup.');
+      }
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      const tmpPath = `${destPath}.download.tmp`;
+      const totalBytes = backup.sizeBytes || 1;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const proc = spawn(binary, ['copyto', remotePath, tmpPath, '--stats=1s', '--stats-one-line'], {
+            windowsHide: true,
+          });
+          let stderr = '';
+          proc.stdout?.on('data', (d: Buffer) => {
+            const m = /(\d+)%/.exec(d.toString('utf8'));
+            if (m?.[1]) {
+              const pct = Math.min(100, parseInt(m[1], 10));
+              onProgress?.({
+                bytesUploaded: Math.round((pct / 100) * totalBytes),
+                totalBytes,
+                percent: pct,
+              });
+            }
+          });
+          proc.stderr?.on('data', (d: Buffer) => {
+            stderr += d.toString('utf8');
+          });
+          proc.on('error', (err) => reject(new Error(`Failed to run rclone: ${err.message}`)));
+          proc.on('close', (code) => {
+            if (code === 0) resolve();
+            else reject(new Error(`rclone download exited with code ${code}: ${stderr.slice(-400)}`));
+          });
+        });
+        fs.renameSync(tmpPath, destPath);
+      } catch (err) {
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    }
+  }
+
+  /**
    * Mirrors a verified local backup atomically into a Google Drive for Desktop
    * synced folder (e.g. `G:\My Drive\MinecraftBackups`).
    */
@@ -478,7 +619,7 @@ export class GoogleDriveService {
       throw new Error('Google Drive mirror folder path is not configured in Settings.');
     }
 
-    const serverDir = path.join(mirrorRoot, sanitizeSegment(backup.serverName));
+    const serverDir = path.join(mirrorRoot, sanitizeSegment(backup.folderSlug || backup.serverName));
     fs.mkdirSync(serverDir, { recursive: true });
     const destZip = path.join(serverDir, backup.fileName);
     const tmpZip = `${destZip}.tmp`;
@@ -552,7 +693,7 @@ export class GoogleDriveService {
       throw new Error('rclone remote path is not configured (e.g. gdrive:MinecraftBackups).');
     }
 
-    const remoteDest = `${remoteBase.replace(/\/+$/, '')}/${sanitizeSegment(backup.serverName)}`;
+    const remoteDest = `${remoteBase.replace(/\/+$/, '')}/${sanitizeSegment(backup.folderSlug || backup.serverName)}`;
     const totalBytes = fs.statSync(backup.localPath).size;
 
     await new Promise<void>((resolve, reject) => {

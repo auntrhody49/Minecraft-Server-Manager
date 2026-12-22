@@ -121,7 +121,7 @@ export function App() {
                 ? `${activeView.serverId}:${activeView.tab}`
                 : activeView.kind
             }
-            onGoHome={() => setActiveView({ kind: 'hub' })}
+            onGoHome={() => setActiveView({ kind: 'hub' }, true)}
           >
             {loading ? (
               <div className="h-full flex flex-col items-center justify-center gap-3 text-slate-400">

@@ -1,17 +1,22 @@
-import { useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ACCENT_PRESETS,
   BANNER_GRADIENTS,
   ICON_PRESETS,
   type BannerHeightPreset,
   type QuickCommand,
+  type ServerIconBackdrop,
+  type ServerIconFit,
+  type ServerIconShape,
   type ServerProfile,
   type ServerTabId,
+  type ServerUiConfig,
 } from '@msm/shared';
 import {
   Image as ImageIcon,
   Palette,
   Plus,
+  RotateCcw,
   Save,
   Sparkles,
   Trash2,
@@ -22,7 +27,9 @@ import {
 import { api, getAssetUrl } from '../../api/client';
 import { getPresetIcon, hexToRgba } from '../../lib/format';
 import { useAppStore } from '../../stores/useAppStore';
+import { ServerAvatar } from '../layout/ServerAvatar';
 import { AnimatedCheckmark, useCompletedPulse } from '../ui/AnimatedCheckmark';
+import { UnsavedChangesBar } from '../ui/UnsavedChangesBar';
 
 interface CustomizeTabProps {
   server: ServerProfile;
@@ -39,6 +46,41 @@ const ALL_TABS: Array<{ id: ServerTabId; label: string }> = [
   { id: 'schedules', label: 'Schedules' },
 ];
 
+type NormalizedUiDraft = ServerUiConfig & {
+  bannerHeight: BannerHeightPreset;
+  bannerPositionY: number;
+  ambientBackground: boolean;
+  ambientBlurPx: number;
+  ambientIntensity: number;
+  surfaceOpacity: number;
+  group: string;
+  iconShape: ServerIconShape;
+  iconFit: ServerIconFit;
+  iconZoom: number;
+  iconPositionX: number;
+  iconPositionY: number;
+  iconBackdrop: ServerIconBackdrop;
+};
+
+function normalizeUiDraft(raw: ServerUiConfig): NormalizedUiDraft {
+  return {
+    ...raw,
+    bannerHeight: raw.bannerHeight ?? 'medium',
+    bannerPositionY: raw.bannerPositionY ?? 50,
+    ambientBackground: raw.ambientBackground ?? true,
+    ambientBlurPx: raw.ambientBlurPx ?? 24,
+    ambientIntensity: raw.ambientIntensity ?? 0.38,
+    surfaceOpacity: raw.surfaceOpacity ?? 0.78,
+    group: raw.group ?? '',
+    iconShape: raw.iconShape ?? 'rounded',
+    iconFit: raw.iconFit ?? 'cover',
+    iconZoom: raw.iconZoom ?? 1,
+    iconPositionX: raw.iconPositionX ?? 50,
+    iconPositionY: raw.iconPositionY ?? 50,
+    iconBackdrop: raw.iconBackdrop ?? 'dark',
+  };
+}
+
 export function CustomizeTab({ server }: CustomizeTabProps) {
   const refreshServers = useAppStore((s) => s.refreshServers);
   const setActiveView = useAppStore((s) => s.setActiveView);
@@ -46,16 +88,12 @@ export function CustomizeTab({ server }: CustomizeTabProps) {
 
   const [name, setName] = useState(server.name);
   const [description, setDescription] = useState(server.description || '');
-  const [ui, setUi] = useState({
-    bannerHeight: 'medium' as BannerHeightPreset,
-    bannerPositionY: 50,
-    ambientBackground: true,
-    ambientBlurPx: 24,
-    ambientIntensity: 0.38,
-    surfaceOpacity: 0.78,
-    group: '',
-    ...server.ui,
-  });
+  const [ui, setUi] = useState<NormalizedUiDraft>(() => normalizeUiDraft(server.ui));
+  const [baseline, setBaseline] = useState(() => ({
+    name: server.name,
+    description: server.description || '',
+    ui: normalizeUiDraft(server.ui),
+  }));
   const [saving, setSaving] = useState(false);
   const savePulse = useCompletedPulse(1800);
 
@@ -68,10 +106,40 @@ export function CustomizeTab({ server }: CustomizeTabProps) {
   const iconFileRef = useRef<HTMLInputElement>(null);
   const bannerFileRef = useRef<HTMLInputElement>(null);
 
+  useEffect(() => {
+    const normalized = normalizeUiDraft(server.ui);
+    setName(server.name);
+    setDescription(server.description || '');
+    setUi(normalized);
+    setBaseline({
+      name: server.name,
+      description: server.description || '',
+      ui: normalized,
+    });
+  }, [server.id]);
+
   const isRemote = Boolean(server.remote?.isRemote);
   const canEditServerIdentity =
     !isRemote || (server.remote?.permissions.includes('server.config') ?? false);
   const bannerImgUrl = ui.bannerType === 'image' ? getAssetUrl(ui.bannerImage) : undefined;
+  const modsTabLabel =
+    server.loader === 'paper' || server.loader === 'purpur' || server.loader === 'spigot'
+      ? 'Plugins'
+      : 'Mods';
+
+  const isDirty = useMemo(() => {
+    return (
+      name !== baseline.name ||
+      description !== baseline.description ||
+      JSON.stringify(ui) !== JSON.stringify(baseline.ui)
+    );
+  }, [name, description, ui, baseline]);
+
+  const revertChanges = () => {
+    setName(baseline.name);
+    setDescription(baseline.description);
+    setUi({ ...baseline.ui });
+  };
 
   const saveChanges = async () => {
     setSaving(true);
@@ -80,18 +148,27 @@ export function CustomizeTab({ server }: CustomizeTabProps) {
         ...ui,
         group: ui.group?.trim() || undefined,
       };
+      const savedName = name.trim() || server.name;
       if (canEditServerIdentity) {
         await api.updateServer(server.id, {
-          name: name.trim() || server.name,
+          name: savedName,
           description,
           ui: nextUi,
         });
       } else {
         await api.updateServerUi(server.id, nextUi);
       }
+      const nextNormalized = normalizeUiDraft(nextUi);
+      setName(savedName);
+      setUi(nextNormalized);
+      setBaseline({
+        name: savedName,
+        description,
+        ui: nextNormalized,
+      });
       await refreshServers();
       savePulse.trigger();
-      pushToast({ level: 'success', title: `Custom UI saved for ${name}` });
+      pushToast({ level: 'success', title: `Custom UI saved for ${savedName}` });
     } catch (err) {
       pushToast({ level: 'error', title: 'Save failed', message: (err as Error).message });
     } finally {
@@ -113,12 +190,20 @@ export function CustomizeTab({ server }: CustomizeTabProps) {
           patchedUi.bannerImage = `${prefix}${patchedUi.bannerImage}`;
         }
       }
-      setUi((prev) => ({ ...prev, ...patchedUi }));
+      const assetPatch =
+        kind === 'icon'
+          ? { iconType: 'image' as const, iconImage: patchedUi.iconImage }
+          : { bannerType: 'image' as const, bannerImage: patchedUi.bannerImage };
+      setUi((prev) => ({ ...prev, ...assetPatch }));
+      setBaseline((prev) => ({ ...prev, ui: { ...prev.ui, ...assetPatch } }));
       await refreshServers();
       pushToast({
         level: 'success',
         title: kind === 'banner' ? 'Banner Image Uploaded' : 'Server Icon Uploaded',
-        message: kind === 'banner' ? 'Adjust blur, focal point, and glass blend below.' : undefined,
+        message:
+          kind === 'banner'
+            ? 'Adjust blur, focal point, and glass blend below.'
+            : 'Adjust icon shape, fit, or zoom below so it frames cleanly.',
       });
     } catch (err) {
       pushToast({ level: 'error', title: 'Upload failed', message: (err as Error).message });
@@ -158,7 +243,7 @@ export function CustomizeTab({ server }: CustomizeTabProps) {
       try {
         await api.removeRemoteConnection(server.remote.connectionId);
         await refreshServers();
-        setActiveView({ kind: 'hub' });
+        setActiveView({ kind: 'hub' }, true);
         pushToast({ level: 'info', title: `Disconnected from ${server.remote.hostLabel}` });
       } catch (err) {
         pushToast({ level: 'error', title: 'Disconnect failed', message: (err as Error).message });
@@ -173,7 +258,7 @@ export function CustomizeTab({ server }: CustomizeTabProps) {
     try {
       await api.deleteServer(server.id);
       await refreshServers();
-      setActiveView({ kind: 'hub' });
+      setActiveView({ kind: 'hub' }, true);
       pushToast({ level: 'info', title: `Unregistered ${server.name}` });
     } catch (err) {
       pushToast({ level: 'error', title: 'Cannot remove server', message: (err as Error).message });
@@ -181,7 +266,7 @@ export function CustomizeTab({ server }: CustomizeTabProps) {
   };
 
   return (
-    <div className="space-y-6 max-w-4xl">
+    <div className="space-y-6 max-w-4xl pb-20">
       <div className="flex items-center justify-between gap-3">
         <div>
           <h3 className="text-base font-bold text-white flex items-center gap-2">
@@ -192,24 +277,36 @@ export function CustomizeTab({ server }: CustomizeTabProps) {
             Personalize this server&apos;s banner, full-workspace ambient blur, frosted glass opacity, accent color, icon, tabs, and quick commands.
           </p>
         </div>
-        <button
-          disabled={saving}
-          onClick={() => void saveChanges()}
-          className="px-5 py-2 rounded-xl text-xs font-semibold text-slate-950 flex items-center gap-1.5 shadow-lg transition-all"
-          style={{ backgroundColor: ui.accentColor }}
-        >
-          {savePulse.completed ? (
-            <>
-              <AnimatedCheckmark size={15} color="#020617" />
-              Saved!
-            </>
-          ) : (
-            <>
-              <Save className="w-3.5 h-3.5" />
-              {saving ? 'Saving...' : 'Save Customization'}
-            </>
+        <div className="flex items-center gap-2">
+          {isDirty && (
+            <button
+              disabled={saving}
+              onClick={revertChanges}
+              className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-600/55 hover:bg-slate-500/75 border border-white/10 text-slate-100 flex items-center gap-1.5 transition-colors disabled:opacity-50"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Revert
+            </button>
           )}
-        </button>
+          <button
+            disabled={saving}
+            onClick={() => void saveChanges()}
+            className="px-5 py-2 rounded-xl text-xs font-semibold text-slate-950 flex items-center gap-1.5 shadow-lg transition-all"
+            style={{ backgroundColor: ui.accentColor }}
+          >
+            {savePulse.completed ? (
+              <>
+                <AnimatedCheckmark size={15} color="#020617" />
+                Saved!
+              </>
+            ) : (
+              <>
+                <Save className="w-3.5 h-3.5" />
+                {saving ? 'Saving...' : 'Save Customization'}
+              </>
+            )}
+          </button>
+        </div>
       </div>
 
       {/* Hero Banner & Full-UI Ambient Background Blend */}
@@ -498,28 +595,209 @@ export function CustomizeTab({ server }: CustomizeTabProps) {
           </div>
         </div>
 
-        {/* Icon Picker */}
-        <div>
-          <div className="flex items-center justify-between mb-2">
-            <label className="text-xs text-slate-300">Server Icon (Sidebar &amp; Header)</label>
-            <input
-              ref={iconFileRef}
-              type="file"
-              accept=".png,.jpg,.jpeg,.webp,.gif"
-              className="hidden"
-              onChange={(e) => {
-                void handleUploadAsset('icon', e.target.files?.[0]);
-                e.target.value = '';
-              }}
-            />
-            <button
-              onClick={() => iconFileRef.current?.click()}
-              className="px-3 py-1 rounded-lg text-xs bg-white/[0.06] hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1.5"
-            >
-              <Upload className="w-3.5 h-3.5" />
-              Upload Custom Icon
-            </button>
+        {/* Icon Picker & Image Framing */}
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="text-xs text-slate-300">Server Icon (Sidebar, Hub &amp; Header)</label>
+            <div className="flex items-center gap-2">
+              <input
+                ref={iconFileRef}
+                type="file"
+                accept=".png,.jpg,.jpeg,.webp,.gif"
+                className="hidden"
+                onChange={(e) => {
+                  void handleUploadAsset('icon', e.target.files?.[0]);
+                  e.target.value = '';
+                }}
+              />
+              {ui.iconType === 'image' && (
+                <button
+                  onClick={() => setUi({ ...ui, iconType: 'preset' })}
+                  className="px-2.5 py-1 rounded-lg text-xs bg-white/[0.04] hover:bg-white/10 border border-white/10 text-slate-300 flex items-center gap-1"
+                >
+                  <X className="w-3 h-3" /> Use Preset Icon
+                </button>
+              )}
+              <button
+                onClick={() => iconFileRef.current?.click()}
+                className="px-3 py-1 rounded-lg text-xs bg-white/[0.06] hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1.5"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Upload Custom Icon
+              </button>
+            </div>
           </div>
+
+          {/* Live Image Icon Framing Studio */}
+          {ui.iconType === 'image' && ui.iconImage && (
+            <div className="bg-[#090d16]/75 border border-white/10 rounded-2xl p-4 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-4">
+                  <div className="flex items-end gap-3">
+                    <div className="flex flex-col items-center gap-1">
+                      <ServerAvatar ui={ui} name={name || server.name} size="xl" className="shadow-xl" />
+                      <span className="text-[10px] text-slate-500">Header</span>
+                    </div>
+                    <div className="flex flex-col items-center gap-1">
+                      <ServerAvatar ui={ui} name={name || server.name} size="md" />
+                      <span className="text-[10px] text-slate-500">Sidebar</span>
+                    </div>
+                    <div className="flex flex-col items-center gap-1">
+                      <ServerAvatar ui={ui} name={name || server.name} size="sm" />
+                      <span className="text-[10px] text-slate-500">Small</span>
+                    </div>
+                  </div>
+                  <div className="text-xs text-slate-400 max-w-xs leading-relaxed">
+                    <div className="font-semibold text-slate-200 mb-0.5">Custom Image Framing</div>
+                    Choose <strong>Circle</strong> for round emblems, increase <strong>Zoom</strong> to trim white corners, or pick <strong>Fit Whole</strong> for wide/transparent logos.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setUi({
+                      ...ui,
+                      iconShape: 'rounded',
+                      iconFit: 'cover',
+                      iconZoom: 1,
+                      iconPositionX: 50,
+                      iconPositionY: 50,
+                      iconBackdrop: 'dark',
+                    })
+                  }
+                  className="px-2.5 py-1.5 rounded-lg text-[11px] bg-white/[0.05] hover:bg-white/10 border border-white/10 text-slate-300 flex items-center gap-1"
+                >
+                  <RotateCcw className="w-3 h-3" /> Reset Framing
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1.5">Frame Shape</label>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: 'rounded', label: 'Rounded' },
+                        { id: 'circle', label: 'Circle' },
+                        { id: 'square', label: 'Square' },
+                      ] as Array<{ id: ServerIconShape; label: string }>
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setUi({ ...ui, iconShape: opt.id })}
+                        className={`py-1.5 rounded-lg text-[11px] border transition-colors ${
+                          ui.iconShape === opt.id
+                            ? 'bg-white/15 border-white/35 text-white font-semibold'
+                            : 'bg-[#0f1623] border-white/10 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1.5">Image Fit</label>
+                  <div className="grid grid-cols-2 gap-1">
+                    {(
+                      [
+                        { id: 'cover', label: 'Fill (Crop)' },
+                        { id: 'contain', label: 'Fit Whole' },
+                      ] as Array<{ id: ServerIconFit; label: string }>
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setUi({ ...ui, iconFit: opt.id })}
+                        className={`py-1.5 rounded-lg text-[11px] border transition-colors ${
+                          ui.iconFit === opt.id
+                            ? 'bg-white/15 border-white/35 text-white font-semibold'
+                            : 'bg-[#0f1623] border-white/10 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1.5">Icon Backdrop</label>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: 'dark', label: 'Dark' },
+                        { id: 'transparent', label: 'Clear' },
+                        { id: 'accent', label: 'Accent' },
+                      ] as Array<{ id: ServerIconBackdrop; label: string }>
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setUi({ ...ui, iconBackdrop: opt.id })}
+                        className={`py-1.5 rounded-lg text-[11px] border transition-colors ${
+                          ui.iconBackdrop === opt.id
+                            ? 'bg-white/15 border-white/35 text-white font-semibold'
+                            : 'bg-[#0f1623] border-white/10 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
+                <div>
+                  <div className="flex justify-between text-[11px] text-slate-300 mb-1">
+                    <span>Zoom</span>
+                    <span className="font-mono text-slate-400">{Math.round(ui.iconZoom * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={100}
+                    max={180}
+                    step={2}
+                    value={Math.round(ui.iconZoom * 100)}
+                    onChange={(e) => setUi({ ...ui, iconZoom: Number(e.target.value) / 100 })}
+                    className="w-full accent-emerald-500"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between text-[11px] text-slate-300 mb-1">
+                    <span>Horizontal Position</span>
+                    <span className="font-mono text-slate-400">{ui.iconPositionX}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={ui.iconPositionX}
+                    onChange={(e) => setUi({ ...ui, iconPositionX: Number(e.target.value) })}
+                    className="w-full accent-emerald-500"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between text-[11px] text-slate-300 mb-1">
+                    <span>Vertical Position</span>
+                    <span className="font-mono text-slate-400">{ui.iconPositionY}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={ui.iconPositionY}
+                    onChange={(e) => setUi({ ...ui, iconPositionY: Number(e.target.value) })}
+                    className="w-full accent-emerald-500"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
           <div className="grid grid-cols-6 sm:grid-cols-12 gap-2">
             {ICON_PRESETS.map((preset) => {
               const Icon = getPresetIcon(preset);
@@ -569,7 +847,7 @@ export function CustomizeTab({ server }: CustomizeTabProps) {
                 }`}
               >
                 {active ? '✓ ' : '+ '}
-                {t.label}
+                {t.id === 'mods' ? modsTabLabel : t.label}
               </button>
             );
           })}
@@ -681,6 +959,16 @@ export function CustomizeTab({ server }: CustomizeTabProps) {
           {server.remote ? 'Disconnect Host' : 'Remove Profile'}
         </button>
       </div>
+
+      <UnsavedChangesBar
+        dirty={isDirty}
+        saving={saving}
+        saved={savePulse.completed}
+        accentColor={ui.accentColor}
+        saveLabel="Save Customization"
+        onSave={saveChanges}
+        onRevert={revertChanges}
+      />
     </div>
   );
 }

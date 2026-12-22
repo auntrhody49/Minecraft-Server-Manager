@@ -10,7 +10,9 @@ export interface UpdateStatusPayload {
     | 'error';
   repo: string;
   currentVersion: string;
+  includePrereleases?: boolean;
   latestVersion?: string;
+  isPrerelease?: boolean;
   releaseUrl?: string;
   releaseNotes?: string;
   publishedAt?: string;
@@ -39,6 +41,7 @@ export interface DesktopBridge {
   getUpdateStatus: () => Promise<UpdateStatusPayload>;
   checkForUpdates: () => Promise<UpdateStatusPayload>;
   downloadAndInstallUpdate: () => Promise<{ ok: boolean; error?: string }>;
+  setIncludePrereleases: (enabled: boolean) => Promise<UpdateStatusPayload | undefined>;
   onUpdateStatus: (callback: (status: UpdateStatusPayload) => void) => () => void;
 }
 

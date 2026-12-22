@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   assertSafeHttpsUrl,
   compareVersions,
+  isPrereleaseVersion,
   isSafeExternalUrl,
   normalizeVersion,
   parseChecksumForAsset,
+  pickLatestEligibleRelease,
   verifySha256ConstantTime,
 } from '../packages/electron/src/updaterUtils';
 
@@ -18,6 +20,48 @@ describe('GitHub Auto-Updater security & parsing utilities', () => {
     expect(compareVersions('1.1.10', '1.1.2')).toBeGreaterThan(0);
     expect(compareVersions('1.1.0', 'v1.1.0')).toBe(0);
     expect(compareVersions('1.0.9', '1.1.0')).toBeLessThan(0);
+
+    expect(isPrereleaseVersion('0.1.0')).toBe(true);
+    expect(isPrereleaseVersion('v0.2.3')).toBe(true);
+    expect(isPrereleaseVersion('1.0.0-beta.1')).toBe(true);
+    expect(isPrereleaseVersion('1.0.0')).toBe(false);
+    expect(isPrereleaseVersion('v2.1.0')).toBe(false);
+  });
+
+  it('selects latest eligible release respecting prerelease channel and required installer asset', () => {
+    const releases = [
+      {
+        tag_name: 'v0.3.0',
+        draft: true,
+        prerelease: true,
+        assets: [{ name: 'msm-installer.exe' }],
+      },
+      {
+        tag_name: 'v0.2.0',
+        draft: false,
+        prerelease: true,
+        assets: [{ name: 'msm-installer.exe' }, { name: 'SHA256SUMS.txt' }],
+      },
+      {
+        tag_name: 'v0.1.5',
+        draft: false,
+        prerelease: true,
+        assets: [{ name: 'only-notes.txt' }],
+      },
+      {
+        tag_name: 'v0.1.0',
+        draft: false,
+        prerelease: false,
+        assets: [{ name: 'msm-installer.exe' }],
+      },
+    ];
+
+    // Pre-release channel enabled picks v0.2.0 (skipping draft v0.3.0)
+    expect(pickLatestEligibleRelease(releases, true, 'msm-installer.exe')?.tag_name).toBe('v0.2.0');
+    // Stable-only channel skips prereleases and picks v0.1.0
+    expect(pickLatestEligibleRelease(releases, false, 'msm-installer.exe')?.tag_name).toBe('v0.1.0');
+    // Missing asset returns null
+    expect(pickLatestEligibleRelease(releases, true, 'nonexistent.exe')).toBeNull();
   });
 
   it('parses SHA256SUMS.txt safely and ignores comments or unrelated assets', () => {

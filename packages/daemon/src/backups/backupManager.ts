@@ -16,8 +16,8 @@ import type { GoogleDriveService } from '../cloud/googleDriveService.js';
 import type { ProcessManager } from '../servers/processManager.js';
 import type { WsHub } from '../ws/hub.js';
 
-function sanitizeSlug(name: string): string {
-  return name.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/_+/g, '_').toLowerCase() || 'server';
+export function sanitizeSlug(name: string): string {
+  return name.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/_+/g, '_').slice(0, 64) || 'server';
 }
 
 function isPathInside(childPath: string, parentPath: string): boolean {
@@ -41,9 +41,45 @@ function globMatchSimple(relPosix: string, pattern: string): boolean {
     return normRel === suffix || normRel.endsWith(`/${suffix}`);
   }
 
-  // Convert simple glob `*` to regex
   const regexStr = `^${normPat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*')}$`;
   return new RegExp(regexStr, 'i').test(normRel);
+}
+
+/**
+ * Identifies critical Minecraft world & core config files that must NEVER be
+ * silently skipped if locked during backup capture.
+ */
+export function isCriticalWorldFile(archivePath: string): boolean {
+  const norm = archivePath.replace(/\\/g, '/').toLowerCase();
+  return (
+    /(^|\/)level\.dat(_old)?$/.test(norm) ||
+    /(^|\/)(region|entities|poi)\/[^/]+\.mca$/.test(norm) ||
+    /(^|\/)(dim-?1|dimensions\/.+)\/(region|entities|poi)\/[^/]+\.mca$/.test(norm) ||
+    /(^|\/)playerdata\/[^/]+\.dat$/.test(norm) ||
+    /(^|\/)data\/[^/]+\.dat$/.test(norm) ||
+    norm === 'server.properties'
+  );
+}
+
+async function probeFileReadableWithRetry(
+  filePath: string,
+  maxAttempts: number,
+  delayMs: number,
+): Promise<{ ok: boolean; error?: string }> {
+  let lastError = '';
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const fd = fs.openSync(filePath, 'r');
+      fs.closeSync(fd);
+      return { ok: true };
+    } catch (err) {
+      lastError = (err as Error).message;
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+  }
+  return { ok: false, error: lastError };
 }
 
 function computeFileHashes(filePath: string): Promise<{ sha256: string; md5: string }> {
@@ -61,30 +97,103 @@ function computeFileHashes(filePath: string): Promise<{ sha256: string; md5: str
 }
 
 /**
- * Verifies a zip archive's central directory and entry headers by streaming
- * through yauzl (zero full-file RAM buffering).
+ * Verifies a zip archive's central directory AND optionally test-decompresses
+ * every entry stream (validating DEFLATE stream + CRC-32 + uncompressed sizes
+ * in O(1) memory) plus optional critical-entry presence check.
  */
-function verifyZipArchive(zipPath: string): Promise<{ valid: boolean; entryCount: number; error?: string }> {
-  return new Promise((resolve) => {
-    yauzl.open(zipPath, { lazyEntries: true, autoClose: true }, (err, zipfile) => {
-      if (err || !zipfile) {
-        resolve({ valid: false, entryCount: 0, error: err?.message ?? 'Unable to open archive' });
-        return;
-      }
+export function verifyZipArchive(
+  zipPath: string,
+  options: { verifyStreams?: boolean; requirePattern?: RegExp } = {},
+): Promise<{ valid: boolean; entryCount: number; matchedPattern?: boolean; error?: string }> {
+  const verifyStreams = options.verifyStreams ?? true;
 
-      let count = 0;
-      zipfile.readEntry();
-      zipfile.on('entry', () => {
-        count++;
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (res: {
+      valid: boolean;
+      entryCount: number;
+      matchedPattern?: boolean;
+      error?: string;
+    }) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+
+    yauzl.open(
+      zipPath,
+      { lazyEntries: true, autoClose: true, validateEntrySizes: true },
+      (err, zipfile) => {
+        if (err || !zipfile) {
+          done({ valid: false, entryCount: 0, error: err?.message ?? 'Unable to open archive' });
+          return;
+        }
+
+        let count = 0;
+        let matchedPattern = !options.requirePattern;
+
         zipfile.readEntry();
-      });
-      zipfile.on('end', () => {
-        resolve({ valid: count > 0, entryCount: count, error: count === 0 ? 'Archive is empty' : undefined });
-      });
-      zipfile.on('error', (zipErr) => {
-        resolve({ valid: false, entryCount: count, error: zipErr.message });
-      });
-    });
+        zipfile.on('entry', (entry: yauzl.Entry) => {
+          count++;
+          if (options.requirePattern && options.requirePattern.test(entry.fileName)) {
+            matchedPattern = true;
+          }
+
+          if (!verifyStreams || /\/$/.test(entry.fileName)) {
+            zipfile.readEntry();
+            return;
+          }
+
+          zipfile.openReadStream(entry, (streamErr, readStream) => {
+            if (streamErr || !readStream) {
+              zipfile.close();
+              done({
+                valid: false,
+                entryCount: count,
+                error: `Corrupt ZIP entry "${entry.fileName}": ${streamErr?.message ?? 'unreadable stream'}`,
+              });
+              return;
+            }
+
+            readStream.on('data', () => {
+              // Drain decompressed bytes through zlib + yauzl size/CRC verification
+            });
+            readStream.on('error', (readErr) => {
+              zipfile.close();
+              done({
+                valid: false,
+                entryCount: count,
+                error: `Decompression/CRC error in "${entry.fileName}": ${readErr.message}`,
+              });
+            });
+            readStream.on('end', () => {
+              zipfile.readEntry();
+            });
+          });
+        });
+
+        zipfile.on('end', () => {
+          if (count === 0) {
+            done({ valid: false, entryCount: 0, error: 'Archive is empty' });
+            return;
+          }
+          if (!matchedPattern) {
+            done({
+              valid: false,
+              entryCount: count,
+              matchedPattern: false,
+              error: 'Archive is missing expected Minecraft world data (level.dat)',
+            });
+            return;
+          }
+          done({ valid: true, entryCount: count, matchedPattern: true });
+        });
+
+        zipfile.on('error', (zipErr) => {
+          done({ valid: false, entryCount: count, error: zipErr.message });
+        });
+      },
+    );
   });
 }
 
@@ -96,47 +205,84 @@ function extractZipSafely(zipPath: string, targetDir: string): Promise<number> {
     const targetAbs = path.resolve(targetDir);
     fs.mkdirSync(targetAbs, { recursive: true });
 
-    yauzl.open(zipPath, { lazyEntries: true, autoClose: true }, (err, zipfile) => {
-      if (err || !zipfile) return reject(err ?? new Error('Failed to open zip for extraction'));
+    yauzl.open(
+      zipPath,
+      { lazyEntries: true, autoClose: true, validateEntrySizes: true },
+      (err, zipfile) => {
+        if (err || !zipfile) return reject(err ?? new Error('Failed to open zip for extraction'));
 
-      let extracted = 0;
-      zipfile.readEntry();
+        let extracted = 0;
+        zipfile.readEntry();
 
-      zipfile.on('entry', (entry: yauzl.Entry) => {
-        const destPath = path.resolve(targetAbs, entry.fileName);
-        if (!isPathInside(destPath, targetAbs)) {
-          zipfile.close();
-          reject(new Error(`Blocked unsafe zip entry path: ${entry.fileName}`));
-          return;
-        }
-
-        if (/\/$/.test(entry.fileName)) {
-          fs.mkdirSync(destPath, { recursive: true });
-          zipfile.readEntry();
-          return;
-        }
-
-        fs.mkdirSync(path.dirname(destPath), { recursive: true });
-        zipfile.openReadStream(entry, (streamErr, readStream) => {
-          if (streamErr || !readStream) {
+        zipfile.on('entry', (entry: yauzl.Entry) => {
+          const destPath = path.resolve(targetAbs, entry.fileName);
+          if (!isPathInside(destPath, targetAbs)) {
             zipfile.close();
-            reject(streamErr ?? new Error(`Failed reading zip entry: ${entry.fileName}`));
+            reject(new Error(`Blocked unsafe zip entry path: ${entry.fileName}`));
             return;
           }
-          const writeStream = fs.createWriteStream(destPath);
-          readStream.on('error', reject);
-          writeStream.on('error', reject);
-          writeStream.on('finish', () => {
-            extracted++;
-            zipfile.readEntry();
-          });
-          readStream.pipe(writeStream);
-        });
-      });
 
-      zipfile.on('end', () => resolve(extracted));
-      zipfile.on('error', reject);
-    });
+          if (/\/$/.test(entry.fileName)) {
+            fs.mkdirSync(destPath, { recursive: true });
+            zipfile.readEntry();
+            return;
+          }
+
+          fs.mkdirSync(path.dirname(destPath), { recursive: true });
+          zipfile.openReadStream(entry, (streamErr, readStream) => {
+            if (streamErr || !readStream) {
+              zipfile.close();
+              reject(streamErr ?? new Error(`Failed reading zip entry: ${entry.fileName}`));
+              return;
+            }
+            const writeStream = fs.createWriteStream(destPath);
+            readStream.on('error', reject);
+            writeStream.on('error', reject);
+            writeStream.on('finish', () => {
+              extracted++;
+              zipfile.readEntry();
+            });
+            readStream.pipe(writeStream);
+          });
+        });
+
+        zipfile.on('end', () => resolve(extracted));
+        zipfile.on('error', reject);
+      },
+    );
+  });
+}
+
+/**
+ * Finds all world directories in a server root: `<level-name>`, `<level-name>_nether`,
+ * `<level-name>_the_end`, PLUS any extra top-level directory containing a `level.dat`
+ * (e.g. Multiverse-Core or custom plugin worlds).
+ */
+export function discoverWorldDirectories(serverRoot: string): string[] {
+  const rootAbs = path.resolve(serverRoot);
+  const props = readServerPropertiesFile(path.join(rootAbs, 'server.properties')).entries;
+  const levelName = props['level-name'] || 'world';
+
+  const found = new Set<string>([levelName, `${levelName}_nether`, `${levelName}_the_end`]);
+  try {
+    const entries = fs.readdirSync(rootAbs, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (fs.existsSync(path.join(rootAbs, entry.name, 'level.dat'))) {
+        found.add(entry.name);
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return Array.from(found).filter((name) => {
+    const full = path.join(rootAbs, name);
+    try {
+      return fs.existsSync(full) && fs.statSync(full).isDirectory();
+    } catch {
+      return false;
+    }
   });
 }
 
@@ -150,12 +296,32 @@ export class BackupManager {
     private readonly wsHub: WsHub,
   ) {}
 
+  /**
+   * Returns a stable backup subfolder slug for a server, locking it onto
+   * `server.backupSettings.folderSlug` on first use so renaming the server's
+   * display name never splits local or Google Drive backup folders.
+   */
+  ensureFolderSlug(server: ServerProfile): string {
+    if (server.backupSettings.folderSlug?.trim()) {
+      return sanitizeSlug(server.backupSettings.folderSlug);
+    }
+    const slug = sanitizeSlug(server.name);
+    const stored = this.store.getServer(server.id);
+    if (stored && !stored.backupSettings.folderSlug) {
+      stored.backupSettings = { ...stored.backupSettings, folderSlug: slug };
+      this.store.upsertServer(stored);
+    }
+    server.backupSettings.folderSlug = slug;
+    return slug;
+  }
+
   resolveBackupDir(server: ServerProfile): string {
     const root = server.backupSettings.customDir?.trim() || this.store.getSettings().backupRootDir.trim();
     if (!root) {
       throw new Error('No backup root directory configured. Set one in App Settings.');
     }
-    const targetDir = path.resolve(root, sanitizeSlug(server.name));
+    const slug = this.ensureFolderSlug(server);
+    const targetDir = path.resolve(root, slug);
 
     // MAXIMUM CAUTION: Refuse to place backups inside the server folder itself!
     if (isPathInside(targetDir, server.path)) {
@@ -236,16 +402,9 @@ export class BackupManager {
     }
 
     // Profile: 'worlds-configs'
-    const props = readServerPropertiesFile(path.join(rootAbs, 'server.properties')).entries;
-    const levelName = props['level-name'] || 'world';
-
-    // 1. World folders (handles both Fabric/Forge/Vanilla single-dir and Paper/Spigot split dimensions)
-    const worldCandidates = [
-      levelName,
-      `${levelName}_nether`,
-      `${levelName}_the_end`,
-    ];
-    for (const w of worldCandidates) {
+    // 1. All world folders (default level-name, Paper split dimensions, AND any extra Multiverse/custom level.dat dirs)
+    const worldDirs = discoverWorldDirectories(rootAbs);
+    for (const w of worldDirs) {
       walkDir(path.join(rootAbs, w));
     }
 
@@ -300,12 +459,13 @@ export class BackupManager {
    * Maximum-caution backup workflow:
    * 1. Locks server against concurrent backup/restore.
    * 2. If server is running: `save-off` -> `save-all flush` -> wait for save confirmation.
-   * 3. Streams files into `.zip.tmp` while hashing SHA-256 + MD5.
-   * 4. ALWAYS re-enables `save-on` in `finally`.
-   * 5. Verifies zip integrity via `yauzl`.
-   * 6. Atomically commits `.zip` + `.meta.json` sidecar.
-   * 7. Prunes old local backups ONLY after verification passes (never deletes last backup).
-   * 8. Optionally uploads to Google Drive and verifies Drive MD5.
+   * 3. Retries & strictly validates readability of all critical world files (never silently skips locked world chunks).
+   * 4. Streams files into `.zip.tmp` while hashing SHA-256 + MD5.
+   * 5. ALWAYS re-enables `save-on` in `finally`.
+   * 6. Verifies ZIP central directory AND decompresses every entry stream (CRC-32 + sizes) BEFORE committing.
+   * 7. Atomically commits `.zip` + `.meta.json` sidecar.
+   * 8. Prunes old local backups safely (preserves cloud-synced records as Cloud-Only; never deletes pre-restore or last backup).
+   * 9. Optionally uploads to Google Drive without failing the local verified backup on transient cloud errors.
    */
   async createBackup(
     serverId: string,
@@ -335,11 +495,12 @@ export class BackupManager {
     const profile = options.profile ?? server.backupSettings.defaultProfile;
     const trigger = options.trigger ?? 'manual';
 
+    const folderSlug = this.ensureFolderSlug(server);
     const backupDir = this.resolveBackupDir(server);
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').replace('T', '_').slice(0, 19);
     const tag = trigger === 'pre-restore' ? `pre-restore_${profile}` : profile;
     const shortId = jobId.slice(-6);
-    const fileName = `${sanitizeSlug(server.name)}_${tag}_${stamp}_${shortId}.zip`;
+    const fileName = `${folderSlug}_${tag}_${stamp}_${shortId}.zip`;
     const finalZipPath = path.join(backupDir, fileName);
     const tmpZipPath = `${finalZipPath}.tmp`;
     const metaPath = finalZipPath.replace(/\.zip$/i, '.meta.json');
@@ -348,6 +509,8 @@ export class BackupManager {
     }
 
     let disabledAutoSave = false;
+    const warnings: string[] = [];
+    const skippedFiles: string[] = [];
 
     try {
       this.emitProgress({
@@ -376,15 +539,42 @@ export class BackupManager {
           25000,
         );
         this.processManager.sendCommand(serverId, 'save-all flush');
-        await waitPromise;
-        // Brief pause to let Windows flush file buffers to disk
-        await new Promise((r) => setTimeout(r, 800));
+        const flushed = await waitPromise;
+        if (!flushed) {
+          warnings.push('Console flush confirmation timed out after 25s; waited extra settle buffer before archiving.');
+          await new Promise((r) => setTimeout(r, 1800));
+        } else {
+          // Brief pause to let Windows flush file buffers to disk
+          await new Promise((r) => setTimeout(r, 800));
+        }
       }
 
       const fileList = this.collectFilesForProfile(server, profile);
       const totalBytes = fileList.reduce((acc, f) => acc + f.sizeBytes, 0);
       if (fileList.length === 0) {
         throw new Error('No files matched this backup profile.');
+      }
+
+      const hasWorldLevelDatOnDisk = fileList.some((f) => /(^|\/)level\.dat$/i.test(f.archivePath));
+
+      // Validate file readability BEFORE piping: retry & fail loudly for critical world files!
+      const readableFiles: Array<{ absPath: string; archivePath: string; sizeBytes: number }> = [];
+      for (const item of fileList) {
+        const critical = isCriticalWorldFile(item.archivePath);
+        const probe = await probeFileReadableWithRetry(item.absPath, critical ? 4 : 1, 250);
+        if (probe.ok) {
+          readableFiles.push(item);
+        } else if (critical) {
+          throw new Error(
+            `Cannot create complete backup: critical world/config file "${item.archivePath}" is locked or unreadable (${probe.error}).`,
+          );
+        } else {
+          skippedFiles.push(item.archivePath);
+        }
+      }
+
+      if (readableFiles.length === 0) {
+        throw new Error('No readable files were available to archive.');
       }
 
       this.emitProgress({
@@ -394,7 +584,7 @@ export class BackupManager {
         percent: 10,
         bytesProcessed: 0,
         totalBytes,
-        message: `Archiving ${fileList.length} files (${(totalBytes / (1024 * 1024)).toFixed(1)} MB uncompressed)...`,
+        message: `Archiving ${readableFiles.length} files (${(totalBytes / (1024 * 1024)).toFixed(1)} MB uncompressed)...`,
       });
 
       const sha256Hash = crypto.createHash('sha256');
@@ -425,7 +615,7 @@ export class BackupManager {
           const now = Date.now();
           if (now - lastEmit < 350) return;
           lastEmit = now;
-          const pct = Math.min(88, 10 + Math.round((prog.fs.processedBytes / Math.max(1, totalBytes)) * 78));
+          const pct = Math.min(86, 10 + Math.round((prog.fs.processedBytes / Math.max(1, totalBytes)) * 76));
           this.emitProgress({
             jobId,
             serverId,
@@ -433,22 +623,15 @@ export class BackupManager {
             percent: pct,
             bytesProcessed: prog.fs.processedBytes,
             totalBytes,
-            message: `Archiving ${prog.entries.processed}/${fileList.length} files...`,
+            message: `Archiving ${prog.entries.processed}/${readableFiles.length} files...`,
           });
         });
 
         archive.pipe(hasher).pipe(output);
 
-        for (const item of fileList) {
-          try {
-            // Quick probe so locked transient files don't abort the entire stream
-            const fd = fs.openSync(item.absPath, 'r');
-            fs.closeSync(fd);
-            archive.file(item.absPath, { name: item.archivePath });
-            archivedFileCount++;
-          } catch {
-            // Skip exclusively locked transient file (e.g. open OS lock) safely
-          }
+        for (const item of readableFiles) {
+          archive.file(item.absPath, { name: item.archivePath });
+          archivedFileCount++;
         }
 
         void archive.finalize();
@@ -465,18 +648,21 @@ export class BackupManager {
         }
       }
 
-      // Verify archive integrity BEFORE committing
+      // Deep ZIP verification (central directory + stream decompression / CRC-32 + level.dat check) BEFORE committing!
       this.emitProgress({
         jobId,
         serverId,
         phase: 'verifying',
-        percent: 92,
+        percent: 90,
         bytesProcessed: totalBytes,
         totalBytes,
-        message: 'Verifying ZIP central directory & checksums...',
+        message: 'Verifying ZIP stream integrity (CRC-32) & checksums...',
       });
 
-      const verify = await verifyZipArchive(tmpZipPath);
+      const verify = await verifyZipArchive(tmpZipPath, {
+        verifyStreams: true,
+        requirePattern: hasWorldLevelDatOnDisk ? /(^|\/)level\.dat$/i : undefined,
+      });
       if (!verify.valid) {
         throw new Error(`Backup archive failed integrity verification: ${verify.error}`);
       }
@@ -488,6 +674,7 @@ export class BackupManager {
         id: jobId,
         serverId,
         serverName: server.name,
+        folderSlug,
         profile,
         fileName,
         localPath: finalZipPath,
@@ -500,23 +687,37 @@ export class BackupManager {
         note: options.note,
         trigger,
         cloudSync: { status: 'none' },
+        ...(skippedFiles.length > 0 ? { skippedFiles } : {}),
+        ...(warnings.length > 0 ? { warnings } : {}),
       };
 
       fs.writeFileSync(metaPath, JSON.stringify(record, null, 2), 'utf8');
       this.store.upsertBackup(record);
 
-      // Local retention pruning (NEVER deletes pre-restore backups, NEVER deletes the last remaining backup)
+      // Local retention pruning (NEVER deletes pre-restore backups, NEVER deletes the last remaining local backup,
+      // and preserves cloud-synced records as Cloud-Only!)
       if (trigger !== 'pre-restore') {
         this.pruneLocalBackups(server);
       }
 
-      // Optional Google Drive upload
+      // Optional Google Drive upload — decoupled so a transient internet drop NEVER fails a valid local backup!
       const shouldUpload =
         (options.uploadToCloud ?? server.backupSettings.autoUploadToCloud) &&
         this.store.getSettings().cloud.provider !== 'none';
 
+      let cloudErrorMsg: string | null = null;
       if (shouldUpload) {
-        await this.uploadBackupToCloud(record.id, jobId);
+        try {
+          await this.uploadBackupToCloud(record.id, jobId);
+        } catch (cloudErr) {
+          cloudErrorMsg = (cloudErr as Error).message;
+          this.wsHub.broadcast({
+            type: 'toast',
+            level: 'warning',
+            title: 'Local Backup Saved — Cloud Sync Failed',
+            message: `Local archive is verified on disk, but Google Drive upload failed: ${cloudErrorMsg}`,
+          });
+        }
       }
 
       const finalRecord = this.store.getBackup(record.id) ?? record;
@@ -527,7 +728,9 @@ export class BackupManager {
         percent: 100,
         bytesProcessed: finalRecord.sizeBytes,
         totalBytes: finalRecord.sizeBytes,
-        message: `Backup verified (${(finalRecord.sizeBytes / (1024 * 1024)).toFixed(1)} MB).`,
+        message: cloudErrorMsg
+          ? `Local backup verified (${(finalRecord.sizeBytes / (1024 * 1024)).toFixed(1)} MB), but cloud upload failed.`
+          : `Backup verified (${(finalRecord.sizeBytes / (1024 * 1024)).toFixed(1)} MB).`,
         backupId: finalRecord.id,
       });
 
@@ -635,6 +838,216 @@ export class BackupManager {
     }
   }
 
+  /**
+   * Downloads a cloud-only backup back to the local backup directory, verifying
+   * SHA-256/MD5 checksums and full ZIP stream integrity before committing.
+   */
+  async downloadBackupFromCloud(
+    serverId: string,
+    backupId: string,
+    existingJobId?: string,
+  ): Promise<BackupRecord> {
+    const server = this.store.getServer(serverId);
+    if (!server) throw new Error(`Server not found: ${serverId}`);
+    const backup = this.store.getBackup(backupId);
+    if (!backup || backup.serverId !== serverId) {
+      throw new Error('Backup record not found for this server.');
+    }
+    if (backup.cloudSync.status !== 'synced') {
+      throw new Error('This backup is not synced to cloud storage.');
+    }
+
+    const backupDir = this.resolveBackupDir(server);
+    const destPath =
+      backup.localPath && !isPathInside(backup.localPath, server.path)
+        ? backup.localPath
+        : path.join(backupDir, path.basename(backup.fileName));
+    const jobId = existingJobId ?? `dl-${crypto.randomBytes(5).toString('hex')}`;
+    const acquireLock = !existingJobId;
+    if (acquireLock) {
+      if (this.activeServerLocks.has(serverId)) {
+        throw new Error(`Another backup, restore, or download is already running for "${server.name}".`);
+      }
+      this.activeServerLocks.add(serverId);
+    }
+
+    try {
+      this.emitProgress({
+        jobId,
+        serverId,
+        phase: 'downloading',
+        percent: 5,
+        bytesProcessed: 0,
+        totalBytes: backup.sizeBytes,
+        message: `Downloading ${backup.fileName} from cloud...`,
+        backupId: backup.id,
+      });
+
+      await this.cloudService.downloadBackup(backup, destPath, (p) => {
+        this.emitProgress({
+          jobId,
+          serverId,
+          phase: 'downloading',
+          percent: Math.min(88, Math.max(5, Math.round(p.percent * 0.85))),
+          bytesProcessed: p.bytesUploaded,
+          totalBytes: p.totalBytes,
+          message: `Downloading from cloud (${p.percent}%)...`,
+          backupId: backup.id,
+        });
+      });
+
+      this.emitProgress({
+        jobId,
+        serverId,
+        phase: 'verifying',
+        percent: 92,
+        bytesProcessed: backup.sizeBytes,
+        totalBytes: backup.sizeBytes,
+        message: 'Verifying downloaded archive SHA-256 & ZIP CRC-32...',
+        backupId: backup.id,
+      });
+
+      const hashes = await computeFileHashes(destPath);
+      if (backup.sha256 && hashes.sha256 !== backup.sha256) {
+        fs.unlinkSync(destPath);
+        throw new Error('Downloaded cloud backup failed SHA-256 verification and was removed.');
+      }
+      if (backup.md5 && hashes.md5 !== backup.md5) {
+        fs.unlinkSync(destPath);
+        throw new Error('Downloaded cloud backup failed MD5 verification and was removed.');
+      }
+      const zipRes = await verifyZipArchive(destPath, { verifyStreams: true });
+      if (!zipRes.valid) {
+        fs.unlinkSync(destPath);
+        throw new Error(`Downloaded cloud backup failed ZIP verification: ${zipRes.error}`);
+      }
+
+      backup.localPath = destPath;
+      backup.sizeBytes = fs.statSync(destPath).size;
+      backup.verified = true;
+      this.store.upsertBackup(backup);
+      this.writeSidecarMeta(backup);
+
+      if (!existingJobId) {
+        this.emitProgress({
+          jobId,
+          serverId,
+          phase: 'done',
+          percent: 100,
+          bytesProcessed: backup.sizeBytes,
+          totalBytes: backup.sizeBytes,
+          message: `Downloaded & verified ${backup.fileName} locally.`,
+          backupId: backup.id,
+        });
+      }
+
+      return backup;
+    } catch (err) {
+      if (!existingJobId) {
+        this.emitProgress({
+          jobId,
+          serverId,
+          phase: 'error',
+          percent: 0,
+          bytesProcessed: 0,
+          message: `Cloud download failed: ${(err as Error).message}`,
+          error: (err as Error).message,
+        });
+      }
+      throw err;
+    } finally {
+      if (acquireLock) {
+        this.activeServerLocks.delete(serverId);
+      }
+    }
+  }
+
+  /**
+   * Scans the server's backup directory for existing `.zip` backups (and `.meta.json`
+   * sidecars) that aren't indexed yet — useful after reinstalling Windows, moving a
+   * backup drive, or copying a backup ZIP manually from Google Drive.
+   */
+  async scanAndImportBackups(serverId: string): Promise<{ imported: number; total: number }> {
+    const server = this.store.getServer(serverId);
+    if (!server) throw new Error(`Server not found: ${serverId}`);
+
+    const backupDir = this.resolveBackupDir(server);
+    if (!fs.existsSync(backupDir)) {
+      return { imported: 0, total: this.store.getBackups(serverId).length };
+    }
+
+    const existing = this.store.getBackups(serverId);
+    const existingByPath = new Set(existing.map((b) => path.resolve(b.localPath).toLowerCase()));
+    const existingByFile = new Map(existing.map((b) => [b.fileName.toLowerCase(), b]));
+
+    const zipEntries = fs
+      .readdirSync(backupDir, { withFileTypes: true })
+      .filter((e) => e.isFile() && /\.zip$/i.test(e.name));
+
+    let imported = 0;
+
+    for (const entry of zipEntries) {
+      const fullPath = path.resolve(backupDir, entry.name);
+      if (existingByPath.has(fullPath.toLowerCase())) continue;
+
+      // Re-link existing cloud-only or relocated record if filename matches
+      const matchedRecord = existingByFile.get(entry.name.toLowerCase());
+      if (matchedRecord) {
+        matchedRecord.localPath = fullPath;
+        this.store.upsertBackup(matchedRecord);
+        imported++;
+        continue;
+      }
+
+      const metaPath = fullPath.replace(/\.zip$/i, '.meta.json');
+      let sidecar: Partial<BackupRecord> | null = null;
+      if (fs.existsSync(metaPath)) {
+        try {
+          sidecar = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Partial<BackupRecord>;
+        } catch {
+          sidecar = null;
+        }
+      }
+
+      const stat = fs.statSync(fullPath);
+      const hashes = await computeFileHashes(fullPath);
+      const zipRes = await verifyZipArchive(fullPath, { verifyStreams: true });
+      const checksumOk = !sidecar?.sha256 || sidecar.sha256 === hashes.sha256;
+
+      const inferredProfile: BackupProfile =
+        sidecar?.profile === 'full' || /_full_/i.test(entry.name) ? 'full' : 'worlds-configs';
+      const inferredTrigger: BackupRecord['trigger'] =
+        sidecar?.trigger ?? (/pre-restore/i.test(entry.name) ? 'pre-restore' : 'manual');
+
+      const record: BackupRecord = {
+        id:
+          sidecar?.id && !this.store.getBackup(sidecar.id)
+            ? sidecar.id
+            : `imp-${crypto.randomBytes(6).toString('hex')}`,
+        serverId,
+        serverName: server.name,
+        folderSlug: this.ensureFolderSlug(server),
+        profile: inferredProfile,
+        fileName: entry.name,
+        localPath: fullPath,
+        sizeBytes: stat.size,
+        fileCount: sidecar?.fileCount ?? zipRes.entryCount,
+        sha256: hashes.sha256,
+        md5: hashes.md5,
+        verified: zipRes.valid && checksumOk,
+        createdAt: sidecar?.createdAt ?? stat.mtime.toISOString(),
+        note: sidecar?.note ?? 'Imported from backup folder',
+        trigger: inferredTrigger,
+        cloudSync: sidecar?.cloudSync ?? { status: 'none' },
+      };
+
+      this.store.upsertBackup(record);
+      imported++;
+    }
+
+    return { imported, total: this.store.getBackups(serverId).length };
+  }
+
   private writeSidecarMeta(backup: BackupRecord): void {
     try {
       const metaPath = backup.localPath.replace(/\.zip$/i, '.meta.json');
@@ -659,7 +1072,14 @@ export class BackupManager {
         if (fs.existsSync(old.localPath)) fs.unlinkSync(old.localPath);
         const meta = old.localPath.replace(/\.zip$/i, '.meta.json');
         if (fs.existsSync(meta)) fs.unlinkSync(meta);
-        this.store.removeBackupRecord(old.id);
+
+        // Preserve metadata record if backup is safely synced to cloud so user can still download/restore it!
+        const hasCloudCopy =
+          old.cloudSync.status === 'synced' &&
+          Boolean(old.cloudSync.remoteId || old.cloudSync.remotePath);
+        if (!hasCloudCopy) {
+          this.store.removeBackupRecord(old.id);
+        }
       } catch {
         // ignore
       }
@@ -669,11 +1089,17 @@ export class BackupManager {
   /**
    * Maximum-caution restore:
    * 1. Requires server to be STOPPED.
-   * 2. Re-verifies backup SHA-256 checksum & zip structure.
-   * 3. Automatically creates a `pre-restore` safety backup FIRST.
-   * 4. Stages extraction into a temp directory and copies cleanly into the server folder.
+   * 2. If archive is Cloud-Only (pruned locally), automatically downloads & verifies it from cloud first!
+   * 3. Re-verifies SHA-256 checksum & deep ZIP CRC-32 stream integrity.
+   * 4. Automatically creates a `pre-restore` safety backup FIRST.
+   * 5. Extracts to staging area with Zip-Slip protection, renames existing world folders to temp backup
+   *    before copying, and automatically rolls back if any copy error occurs!
    */
-  async restoreBackup(serverId: string, backupId: string, confirmationText: string): Promise<{ safetyBackupId: string; restoredFiles: number }> {
+  async restoreBackup(
+    serverId: string,
+    backupId: string,
+    confirmationText: string,
+  ): Promise<{ safetyBackupId: string; restoredFiles: number }> {
     const server = this.store.getServer(serverId);
     if (!server) throw new Error(`Server not found: ${serverId}`);
 
@@ -686,24 +1112,30 @@ export class BackupManager {
       throw new Error(`Stop "${server.name}" completely before restoring a backup.`);
     }
 
-    const backup = this.store.getBackup(backupId);
+    let backup = this.store.getBackup(backupId);
     if (!backup || backup.serverId !== serverId) {
       throw new Error('Backup record not found for this server.');
-    }
-    if (!fs.existsSync(backup.localPath)) {
-      throw new Error(`Backup archive missing on disk: ${backup.localPath}`);
     }
 
     const jobId = `rst-${crypto.randomBytes(5).toString('hex')}`;
 
-    // Verify integrity BEFORE making any changes
+    // If local archive was pruned or moved, pull it cleanly from cloud storage first!
+    if (!fs.existsSync(backup.localPath)) {
+      if (backup.cloudSync.status === 'synced') {
+        backup = await this.downloadBackupFromCloud(serverId, backupId, jobId);
+      } else {
+        throw new Error(`Backup archive missing on disk: ${backup.localPath}`);
+      }
+    }
+
+    // Re-verify full SHA-256 + CRC-32 stream integrity BEFORE touching anything
     this.emitProgress({
       jobId,
       serverId,
       phase: 'verifying',
-      percent: 10,
+      percent: 15,
       bytesProcessed: 0,
-      message: 'Re-verifying backup SHA-256 checksum before restore...',
+      message: 'Re-verifying backup SHA-256 & ZIP CRC-32 before restore...',
     });
 
     const hashes = await computeFileHashes(backup.localPath);
@@ -712,7 +1144,7 @@ export class BackupManager {
         `Restore aborted! Backup archive checksum mismatch (file may be corrupted on disk).`,
       );
     }
-    const zipCheck = await verifyZipArchive(backup.localPath);
+    const zipCheck = await verifyZipArchive(backup.localPath, { verifyStreams: true });
     if (!zipCheck.valid) {
       throw new Error(`Restore aborted! ZIP verification failed: ${zipCheck.error}`);
     }
@@ -728,6 +1160,7 @@ export class BackupManager {
     this.activeServerLocks.add(serverId);
     const backupDir = this.resolveBackupDir(server);
     const stageDir = path.join(backupDir, `.restore-stage-${Date.now()}`);
+    const movedWorldBackups: Array<{ dest: string; tempPrev: string }> = [];
 
     try {
       this.emitProgress({
@@ -747,24 +1180,52 @@ export class BackupManager {
         phase: 'restoring',
         percent: 80,
         bytesProcessed: 0,
-        message: 'Applying staged files safely into server folder...',
+        message: 'Applying staged files atomically into server folder...',
       });
 
-      // Replace only top-level directories/files that exist inside the backup archive!
-      // For world folders present in the backup, remove the old world dir first so stale
-      // region files don't mix with restored chunks (we already took the pre-restore safety backup!).
       const stagedTop = fs.readdirSync(stageDir, { withFileTypes: true });
-      const props = readServerPropertiesFile(path.join(server.path, 'server.properties')).entries;
-      const levelName = props['level-name'] || 'world';
-      const worldDirNames = new Set([levelName, `${levelName}_nether`, `${levelName}_the_end`]);
+      const currentProps = readServerPropertiesFile(path.join(server.path, 'server.properties')).entries;
+      const stagedProps = readServerPropertiesFile(path.join(stageDir, 'server.properties')).entries;
+      const currentLevel = currentProps['level-name'] || 'world';
+      const stagedLevel = stagedProps['level-name'] || currentLevel;
 
+      const worldDirNames = new Set([
+        currentLevel,
+        `${currentLevel}_nether`,
+        `${currentLevel}_the_end`,
+        stagedLevel,
+        `${stagedLevel}_nether`,
+        `${stagedLevel}_the_end`,
+        ...discoverWorldDirectories(server.path),
+        ...discoverWorldDirectories(stageDir),
+      ]);
+
+      const swapStamp = Date.now();
       for (const entry of stagedTop) {
         const src = path.join(stageDir, entry.name);
         const dest = path.join(server.path, entry.name);
-        if (entry.isDirectory() && worldDirNames.has(entry.name) && fs.existsSync(dest)) {
-          fs.rmSync(dest, { recursive: true, force: true });
+        const isWorldDir =
+          entry.isDirectory() &&
+          (worldDirNames.has(entry.name) || fs.existsSync(path.join(src, 'level.dat')));
+
+        if (isWorldDir && fs.existsSync(dest)) {
+          // Instant atomic rename to temp backup before copying so we can auto-rollback if cpSync fails!
+          const tempPrev = path.join(server.path, `.${entry.name}.msm-pre-restore-${swapStamp}`);
+          fs.renameSync(dest, tempPrev);
+          movedWorldBackups.push({ dest, tempPrev });
         }
         fs.cpSync(src, dest, { recursive: true, force: true });
+      }
+
+      // All files applied cleanly — now remove the temporary pre-restore world copies
+      for (const moved of movedWorldBackups) {
+        try {
+          if (fs.existsSync(moved.tempPrev)) {
+            fs.rmSync(moved.tempPrev, { recursive: true, force: true });
+          }
+        } catch {
+          // non-fatal cleanup warning
+        }
       }
 
       this.emitProgress({
@@ -778,13 +1239,27 @@ export class BackupManager {
 
       return { safetyBackupId: safetyBackup.id, restoredFiles };
     } catch (err) {
+      // AUTOMATIC ROLLBACK: Restore any moved world directories back into place!
+      for (const moved of movedWorldBackups.reverse()) {
+        try {
+          if (fs.existsSync(moved.tempPrev)) {
+            if (fs.existsSync(moved.dest)) {
+              fs.rmSync(moved.dest, { recursive: true, force: true });
+            }
+            fs.renameSync(moved.tempPrev, moved.dest);
+          }
+        } catch {
+          // Safety ZIP backup still exists intact
+        }
+      }
+
       this.emitProgress({
         jobId,
         serverId,
         phase: 'error',
         percent: 0,
         bytesProcessed: 0,
-        message: `Restore failed: ${(err as Error).message}`,
+        message: `Restore failed (original world rolled back): ${(err as Error).message}`,
         error: (err as Error).message,
       });
       throw err;
@@ -798,20 +1273,38 @@ export class BackupManager {
     }
   }
 
-  deleteBackup(backupId: string): void {
+  /**
+   * Deletes local backup archive. If the backup is safely synced to Google Drive
+   * and existed locally, removes ONLY the local file (keeping the Cloud-Only record
+   * so it remains downloadable); deleting an already Cloud-Only or local-only record
+   * removes it from the index.
+   */
+  deleteBackup(backupId: string): { keptCloudRecord: boolean } {
     const backup = this.store.getBackup(backupId);
     if (!backup) throw new Error('Backup not found.');
-    if (fs.existsSync(backup.localPath)) {
+    const existedLocally = fs.existsSync(backup.localPath);
+    if (existedLocally) {
       fs.unlinkSync(backup.localPath);
     }
     const meta = backup.localPath.replace(/\.zip$/i, '.meta.json');
     if (fs.existsSync(meta)) {
       fs.unlinkSync(meta);
     }
+
+    const hasCloudCopy =
+      backup.cloudSync.status === 'synced' &&
+      Boolean(backup.cloudSync.remoteId || backup.cloudSync.remotePath);
+    if (existedLocally && hasCloudCopy) {
+      return { keptCloudRecord: true };
+    }
+
     this.store.removeBackupRecord(backupId);
+    return { keptCloudRecord: false };
   }
 
-  async verifyExistingBackup(backupId: string): Promise<{ valid: boolean; sha256Matches: boolean; entryCount: number; error?: string }> {
+  async verifyExistingBackup(
+    backupId: string,
+  ): Promise<{ valid: boolean; sha256Matches: boolean; entryCount: number; error?: string }> {
     const backup = this.store.getBackup(backupId);
     if (!backup) throw new Error('Backup not found.');
     if (!fs.existsSync(backup.localPath)) {
@@ -819,10 +1312,11 @@ export class BackupManager {
     }
     const hashes = await computeFileHashes(backup.localPath);
     const sha256Matches = !backup.sha256 || hashes.sha256 === backup.sha256;
-    const zipRes = await verifyZipArchive(backup.localPath);
+    const zipRes = await verifyZipArchive(backup.localPath, { verifyStreams: true });
     const valid = sha256Matches && zipRes.valid;
     backup.verified = valid;
     this.store.upsertBackup(backup);
+    this.writeSidecarMeta(backup);
     return { valid, sha256Matches, entryCount: zipRes.entryCount, error: zipRes.error };
   }
 }
