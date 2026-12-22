@@ -12,18 +12,22 @@ $srcPath = (Resolve-Path $SourcePng).Path
 $dstPath = Join-Path (Split-Path $srcPath -Parent) (Split-Path $TargetIco -Leaf)
 
 $srcImg = [System.Drawing.Image]::FromFile($srcPath)
-$sizes = @(16, 32, 48, 64, 128, 256)
+$sizes = @(16, 24, 32, 48, 64, 128, 256)
 $pngBuffers = New-Object System.Collections.ArrayList
 
 try {
+  $ia = New-Object System.Drawing.Imaging.ImageAttributes
+  $ia.SetWrapMode([System.Drawing.Drawing2D.WrapMode]::TileFlipXY)
   foreach ($sz in $sizes) {
-    $bmp = New-Object System.Drawing.Bitmap($sz, $sz)
+    $bmp = New-Object System.Drawing.Bitmap($sz, $sz, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $gfx = [System.Drawing.Graphics]::FromImage($bmp)
     $gfx.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
     $gfx.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
     $gfx.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $gfx.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
     $gfx.Clear([System.Drawing.Color]::Transparent)
-    $gfx.DrawImage($srcImg, 0, 0, $sz, $sz)
+    $destRect = New-Object System.Drawing.Rectangle(0, 0, $sz, $sz)
+    $gfx.DrawImage($srcImg, $destRect, 0, 0, $srcImg.Width, $srcImg.Height, [System.Drawing.GraphicsUnit]::Pixel, $ia)
     $gfx.Dispose()
 
     $ms = New-Object System.IO.MemoryStream
@@ -32,6 +36,7 @@ try {
     [void]$pngBuffers.Add(@{ Size = $sz; Bytes = $ms.ToArray() })
     $ms.Dispose()
   }
+  $ia.Dispose()
 } finally {
   $srcImg.Dispose()
 }

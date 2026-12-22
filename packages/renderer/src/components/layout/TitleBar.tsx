@@ -17,7 +17,7 @@ export function TitleBar() {
         <img
           src="./app-icon.png"
           alt="Minecraft Server Manager"
-          className="w-6 h-6 rounded-md object-cover border border-white/10 shadow-sm"
+          className="w-6 h-6 object-contain drop-shadow-[0_1px_3px_rgba(0,0,0,0.6)]"
         />
         <span className="text-xs font-semibold tracking-wide text-slate-200">
           Minecraft Server Manager
